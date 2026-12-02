@@ -1688,6 +1688,7 @@ impl LayoutThread {
             reflow_statistics,
             reflow_request.frame_focused,
             dark_canvas_color,
+            self.is_iframe,
         );
 
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;

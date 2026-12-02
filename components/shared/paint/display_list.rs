@@ -1061,6 +1061,11 @@ pub struct PaintDisplayListInfo {
     /// If this display list contains a blinking caret, this value will be filled with its animation
     /// key and original color value so that the painter can animate the caret.
     pub caret_property_binding: Option<(PropertyBindingKey<ColorF>, ColorF)>,
+
+    /// The canvas color to paint behind this (root) display list when its page has no
+    /// background of its own and isn't light: the `Canvas` system color of a dark color scheme.
+    /// `Paint` draws it unless the rendering context is transparent.
+    pub canvas_color: Option<ColorF>,
 }
 
 impl PaintDisplayListInfo {
@@ -1115,6 +1120,7 @@ impl PaintDisplayListInfo {
             paint_timing_report: PaintTimingReport::default(),
             paint_timing_info: PaintTimingInfo::now(),
             caret_property_binding: Default::default(),
+            canvas_color: None,
         }
     }
 

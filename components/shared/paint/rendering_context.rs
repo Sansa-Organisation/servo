@@ -32,6 +32,13 @@ use webrender_api::units::{DeviceIntRect, DevicePixel};
 /// management, and destruction of the rendering context and its associated
 /// resources.
 pub trait RenderingContext {
+    /// Whether this context's surface is see-through where pages don't paint (a transparent
+    /// window, e.g. with vibrancy behind it): nothing is drawn behind the pages, not even the
+    /// canvas color of a dark page.
+    fn transparent(&self) -> bool {
+        false
+    }
+
     /// Prepare this [`RenderingContext`] to be rendered upon by Servo. For instance,
     /// by binding a framebuffer to the current OpenGL context.
     fn prepare_for_rendering(&self) {}
@@ -410,9 +417,17 @@ pub struct WindowRenderingContext {
     /// The inner size of the window in physical pixels which excludes OS decorations.
     size: Cell<PhysicalSize<u32>>,
     surfman_context: SurfmanRenderingContext,
+    transparent: Cell<bool>,
 }
 
 impl WindowRenderingContext {
+    /// Make the surface see-through where pages don't paint (see
+    /// [`RenderingContext::transparent`]). The window itself must be non-opaque, and this has
+    /// to be set before a `WebView` is created with this context.
+    pub fn set_transparent(&self, transparent: bool) {
+        self.transparent.set(transparent);
+    }
+
     pub fn new(
         display_handle: DisplayHandle,
         window_handle: WindowHandle,
@@ -466,6 +481,7 @@ impl WindowRenderingContext {
         Ok(Self {
             size: Cell::new(size),
             surfman_context,
+            transparent: Cell::new(false),
         })
     }
 
@@ -531,6 +547,10 @@ impl WindowRenderingContext {
 }
 
 impl RenderingContext for WindowRenderingContext {
+    fn transparent(&self) -> bool {
+        self.transparent.get()
+    }
+
     fn prepare_for_rendering(&self) {
         self.surfman_context.prepare_for_rendering();
     }

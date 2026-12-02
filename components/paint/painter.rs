@@ -198,12 +198,16 @@ impl Painter {
 
         rendering_context.prepare_for_rendering();
         let clear_color = servo_config::pref!(shell_background_color_rgba);
-        let clear_color = ColorF::new(
-            clear_color[0] as f32,
-            clear_color[1] as f32,
-            clear_color[2] as f32,
-            clear_color[3] as f32,
-        );
+        let clear_color = if rendering_context.transparent() {
+            ColorF::TRANSPARENT
+        } else {
+            ColorF::new(
+                clear_color[0] as f32,
+                clear_color[1] as f32,
+                clear_color[2] as f32,
+                clear_color[3] as f32,
+            )
+        };
 
         // Use same texture upload method as Gecko with ANGLE:
         // https://searchfox.org/mozilla-central/source/gfx/webrender_bindings/src/bindings.rs#1215-1219
@@ -731,6 +735,23 @@ impl Painter {
 
             let scaled_webview_rect = webview_renderer.rect /
                 webview_renderer.device_pixels_per_page_pixel_not_including_pinch_zoom();
+            // A dark page's canvas, unless the surface is meant to be see-through.
+            if let Some(canvas_color) = webview_renderer.canvas_color &&
+                !self.rendering_context.transparent()
+            {
+                let rect = LayoutRect::from_untyped(&scaled_webview_rect.to_untyped());
+                builder.push_rect(
+                    &webrender_api::CommonItemProperties::new(
+                        rect,
+                        SpaceAndClipInfo {
+                            spatial_id: webview_reference_frame,
+                            clip_chain_id,
+                        },
+                    ),
+                    rect,
+                    canvas_color,
+                );
+            }
             builder.push_iframe(
                 LayoutRect::from_untyped(&scaled_webview_rect.to_untyped()),
                 LayoutRect::from_untyped(&scaled_webview_rect.to_untyped()),
@@ -1096,6 +1117,7 @@ impl Painter {
 
         let old_scale = webview_renderer.device_pixels_per_page_pixel();
         let pipeline_id = display_list_info.pipeline_id;
+        let canvas_color = display_list_info.canvas_color;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
 
         details.install_new_scroll_tree(display_list_info.scroll_tree);
@@ -1143,7 +1165,13 @@ impl Painter {
 
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
-        if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
+        let canvas_changed = is_root_pipeline && webview_renderer.canvas_color != canvas_color;
+        if canvas_changed {
+            webview_renderer.canvas_color = canvas_color;
+        }
+        if is_root_pipeline &&
+            (canvas_changed || old_scale != webview_renderer.device_pixels_per_page_pixel())
+        {
             self.send_root_pipeline_display_list_in_transaction(&mut transaction);
         }
 

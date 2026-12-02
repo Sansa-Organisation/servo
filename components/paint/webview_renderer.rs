@@ -107,6 +107,8 @@ pub(crate) struct WebViewRenderer {
     touch_handler: TouchHandler,
     /// "Desktop-style" zoom that resizes the viewport to fit the window.
     pub page_zoom: Scale<f32, CSSPixel, DeviceIndependentPixel>,
+    /// The canvas color of the root page (see `PaintDisplayListInfo::canvas_color`).
+    pub canvas_color: Option<webrender_api::ColorF>,
     /// "Mobile-style" zoom that does not reflow the page. When there is no [`PinchZoom`] a
     /// zoom factor of 1.0 is implied and the [`PinchZoom::transform`] will be the identity.
     pinch_zoom: PinchZoom,
@@ -160,6 +162,7 @@ impl WebViewRenderer {
             pending_scroll_zoom_events: Default::default(),
             pending_wheel_events: Default::default(),
             page_zoom: DEFAULT_PAGE_ZOOM,
+            canvas_color: None,
             pinch_zoom: PinchZoom::new(rect),
             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
             hidden: false,
