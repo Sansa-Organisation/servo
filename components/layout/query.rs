@@ -25,6 +25,7 @@ use servo_base::text::Utf32CodeUnits;
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
 use servo_url::ServoUrl;
 use style::Zero;
+use style::computed_values::box_sizing::T as BoxSizing;
 use style::computed_values::display::T as Display;
 use style::computed_values::position::T as Position;
 use style::computed_values::visibility::T as Visibility;
@@ -411,12 +412,27 @@ pub fn process_resolved_style_request(
                 .map(|fragment| fragment.padding)
                 .unwrap_or_default()
         });
+        // The used value of `width` and `height` is the size of the box `box-sizing` names, so with
+        // `border-box` it includes padding and border (as in Gecko and Blink).
+        let box_sizing_extra = LazyCell::new(|| {
+            fragment
+                .retrieve_box_fragment()
+                .filter(|_| style.get_position().box_sizing == BoxSizing::BorderBox)
+                .map(|fragment| {
+                    let (p, b) = (fragment.padding, fragment.border);
+                    (
+                        p.left + p.right + b.left + b.right,
+                        p.top + p.bottom + b.top + b.bottom,
+                    )
+                })
+                .unwrap_or_default()
+        });
         match longhand_id {
             LonghandId::Width if resolved_size_should_be_used_value(fragment) => {
-                content_rect.size.width
+                content_rect.size.width + box_sizing_extra.0
             },
             LonghandId::Height if resolved_size_should_be_used_value(fragment) => {
-                content_rect.size.height
+                content_rect.size.height + box_sizing_extra.1
             },
             LonghandId::MarginBottom => margins.bottom,
             LonghandId::MarginTop => margins.top,
