@@ -71,17 +71,16 @@ const SELECT_BOX_STYLE: &str = "
 
 const TEXT_CONTAINER_STYLE: &str = "flex: 1;";
 
+// A CSS triangle in the select's text color. (An SVG `data:` image can't see `currentcolor`: it
+// always painted black, invisible on a dark select.)
 const CHEVRON_CONTAINER_STYLE: &str = "
-    background-image: url('data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"180\" height=\"180\" viewBox=\"0 0 180 180\"> <path d=\"M10 50h160L90 130z\" style=\"fill:currentcolor\"/> </svg>');
-    background-size: 100%;
-    background-repeat: no-repeat;
-    background-position: center;
-
-    vertical-align: middle;
-    line-height: 1;
     display: inline-block;
-    width: 0.75em;
-    height: 0.75em;
+    width: 0;
+    height: 0;
+    border-inline: 0.28em solid transparent;
+    border-block-start: 0.34em solid currentcolor;
+    vertical-align: middle;
+    opacity: 0.8;
 ";
 
 #[derive(JSTraceable, MallocSizeOf)]
