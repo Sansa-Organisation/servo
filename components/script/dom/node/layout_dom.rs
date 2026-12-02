@@ -251,6 +251,19 @@ impl<'dom> LayoutDom<'dom, Node> {
     pub(crate) fn selection_for_text_node(&self) -> Option<RangeAny<Utf32CodeUnits>> {
         if let Some(shadow_root) = self.containing_shadow_root_for_layout() {
             let host = shadow_root.get_host_for_layout();
+            // The placeholder (shown only while the value is empty) gets the caret, never a
+            // highlighted selection: it isn't the value.
+            if self.parent_node_ref().is_some_and(|parent| {
+                parent.implemented_pseudo_element() == Some(PseudoElement::Placeholder)
+            }) {
+                let has_selection = match host.downcast::<HTMLInputElement>() {
+                    Some(input) => input.selection_for_layout().is_some(),
+                    None => host
+                        .downcast::<HTMLTextAreaElement>()
+                        .is_some_and(|textarea| textarea.selection_for_layout().is_some()),
+                };
+                return has_selection.then(|| caret_at_start());
+            }
             if let Some(input) = host.downcast::<HTMLInputElement>() {
                 return input.selection_for_layout();
             }
@@ -435,4 +448,9 @@ impl From<ElementTypeIdWrapper> for LayoutElementType {
             _ => Self::Element,
         }
     }
+}
+
+/// A collapsed selection at the start of a text node: the caret in a text control's placeholder.
+pub(crate) fn caret_at_start() -> RangeAny<Utf32CodeUnits> {
+    RangeAny::new(Some(Utf32CodeUnits(0)), Some(Utf32CodeUnits(0)))
 }

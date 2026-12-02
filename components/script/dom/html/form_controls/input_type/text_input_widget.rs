@@ -66,8 +66,11 @@ impl TextInputWidget {
         if let Some(character_data) = shadow_tree.value_character_data() {
             updated |= character_data.set_text_run_selection(new_range);
         }
+        // The placeholder shows only while the value is empty: it gets the caret, never a
+        // highlighted selection.
         if let Some(character_data) = shadow_tree.placeholder_character_data_if_exists() {
-            updated |= character_data.set_text_run_selection(new_range);
+            let caret = new_range.map(|_| crate::dom::node::layout_dom::caret_at_start());
+            updated |= character_data.set_text_run_selection(caret);
         }
         updated
     }
