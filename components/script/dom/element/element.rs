@@ -5095,6 +5095,8 @@ impl VirtualMethods for Element {
                 child.dirty(cx.no_gc(), NodeDamage::Other);
             }
         }
+        // Kroma patch: `:has()` anchors whose relative selector may now match differently.
+        self.dirty_has_anchors_after_mutation(cx.no_gc(), mutation);
     }
 
     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
@@ -5127,6 +5129,66 @@ impl VirtualMethods for Element {
     }
 }
 impl Element {
+    /// Kroma patch: after a child-list change under `self`, restyle the `:has()` anchors it may
+    /// affect. Stylo flags anchors (`ANCHORS_RELATIVE_SELECTOR*`) and the elements a `:has()`
+    /// search walked through (`RELATIVE_SELECTOR_SEARCH_DIRECTION_*`) while matching, so follow
+    /// those flags from the change point: back through earlier siblings (`:has(+ x)`,
+    /// `:has(~ x)`) and up through ancestors (`:has(x)` deep inside), stopping where no search
+    /// reached. State and attribute changes are handled in layout (patches/servo-layout).
+    fn dirty_has_anchors_after_mutation(&self, no_gc: &NoGC, mutation: &ChildrenMutation) {
+        let anchor = ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR |
+            ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT;
+        let sibling_search = ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING;
+        let ancestor_search = ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR;
+
+        // Earlier siblings of `start` (inclusive) that anchor a sibling `:has()`.
+        let walk_back = |start: &Node| {
+            for node in start.inclusively_preceding_siblings_unrooted(no_gc) {
+                let Some(element) = node.downcast::<Element>() else {
+                    continue;
+                };
+                let flags = element.get_selector_flags();
+                if flags.intersects(anchor) {
+                    node.dirty(no_gc, NodeDamage::Other);
+                }
+                if !flags.intersects(anchor | sibling_search) {
+                    break;
+                }
+            }
+        };
+
+        let prev = match *mutation {
+            ChildrenMutation::Append { prev } | ChildrenMutation::Insert { prev, .. } => Some(prev),
+            ChildrenMutation::Replace { prev, .. } => prev,
+            _ => None,
+        };
+        if let Some(prev) = prev {
+            walk_back(prev);
+        }
+
+        // `self` and its ancestors: anchors of `:has(x)` with `x` somewhere below.
+        let mut current = Some(DomRoot::from_ref(self.upcast::<Node>()));
+        while let Some(node) = current {
+            let Some(element) = node.downcast::<Element>() else {
+                break;
+            };
+            let flags = element.get_selector_flags();
+            if flags.intersects(anchor) {
+                node.dirty(no_gc, NodeDamage::Other);
+            }
+            if flags.intersects(sibling_search) {
+                // `:has(+ .a .b)`: the anchor is an earlier sibling of an ancestor.
+                if let Some(prev) = node.GetPreviousSibling() {
+                    walk_back(&prev);
+                }
+            }
+            if !flags.intersects(anchor | ancestor_search) {
+                break;
+            }
+            current = node.GetParentNode();
+        }
+    }
+
     pub(crate) fn client_rect(&self, no_gc: &NoGC) -> Rect<i32, CSSPixel> {
         let doc = self.node.owner_doc();
 
