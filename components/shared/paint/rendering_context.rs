@@ -118,9 +118,12 @@ impl SurfmanRenderingContext {
     ) -> Result<Self, Error> {
         let device = connection.create_device(adapter)?;
 
-        let flags = ContextAttributeFlags::ALPHA |
-            ContextAttributeFlags::DEPTH |
-            ContextAttributeFlags::STENCIL;
+        // KROMA spike: optionally drop the full-size depth/stencil renderbuffer.
+        let flags = match std::env::var("KROMA_DEPTH").as_deref() {
+            Ok("none") => ContextAttributeFlags::ALPHA,
+            Ok("depth") => ContextAttributeFlags::ALPHA | ContextAttributeFlags::DEPTH,
+            _ => ContextAttributeFlags::ALPHA | ContextAttributeFlags::DEPTH | ContextAttributeFlags::STENCIL,
+        };
         let gl_api = connection.gl_api();
         let version = match &gl_api {
             GLApi::GLES => surfman::GLVersion { major: 3, minor: 0 },

@@ -261,6 +261,22 @@ impl Painter {
                 render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
                 scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
                 shared_font_namespace: Some(painter_id.into()),
+                // KROMA spike knobs (env): smaller texture-cache atlases, tile size.
+                texture_cache_config: match std::env::var("KROMA_TEXCACHE").as_deref() {
+                    Ok("small") => webrender::TextureCacheConfig {
+                        color8_linear_texture_size: 1024,
+                        color8_nearest_texture_size: 256,
+                        color8_glyph_texture_size: 1024,
+                        alpha8_texture_size: 512,
+                        alpha8_glyph_texture_size: 1024,
+                        alpha16_texture_size: 256,
+                    },
+                    _ => webrender::TextureCacheConfig::DEFAULT,
+                },
+                picture_tile_size: std::env::var("KROMA_TILE").ok().and_then(|v| {
+                    let (w, h) = v.split_once('x')?;
+                    Some(webrender::api::units::DeviceIntSize::new(w.parse().ok()?, h.parse().ok()?))
+                }),
                 ..Default::default()
             },
             None,
@@ -811,6 +827,34 @@ impl Painter {
     }
 
     pub(crate) fn toggle_webrender_debug(&mut self, option: WebRenderDebugOption) {
+        // KROMA spike: repurpose RenderTargetDebug as "memory pressure" so the
+        // embedder can ask WebRender to drop caches/pools without a new API.
+        if matches!(option, WebRenderDebugOption::RenderTargetDebug) &&
+            std::env::var("KROMA_MEMPRESSURE_HOOK").is_ok()
+        {
+            // Order matters. Hiding a webview sends its new (empty) root scene through the
+            // scene-builder thread, but memory pressure goes straight to the render backend.
+            // If the backend handled pressure first, the next frame would re-rasterize the
+            // still-visible old scene into fresh textures and nothing would be freed.
+            // 1. Wait until every pending scene (the hidden one) has reached the backend.
+            self.webrender_api.flush_scene_builder();
+            // 2. Drop caches against the hidden scene.
+            self.webrender_api.notify_memory_pressure();
+            // 3. Round trip through the backend's queue: the pressure result is now queued.
+            let _ = self.report_memory();
+            // 4. Apply it now (frees the texture cache, staging and upload pools) instead
+            //    of waiting for the embedder's next paint.
+            if self.rendering_context.make_current().is_ok() &&
+                let Some(renderer) = self.webrender_renderer.as_mut()
+            {
+                renderer.update();
+            }
+            // A fresh frame from the hidden scene lets render-target pools shrink.
+            let mut txn = Transaction::new();
+            self.generate_frame(&mut txn, RenderReasons::TESTING);
+            self.send_transaction(txn);
+            return;
+        }
         let Some(renderer) = self.webrender_renderer.as_mut() else {
             return;
         };
