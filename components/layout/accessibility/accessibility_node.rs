@@ -356,6 +356,13 @@ impl AccessibilityNode {
             trace!("node text content = {text_content:?}");
             // FIXME: this should take into account editing selection units (grapheme clusters?)
             local_damage.insert(self.set_value(&text_content));
+            // Whitespace between elements is no text to read out. (It still separates words in
+            // names computed from contents: see `label_from_descendants`.)
+            if text_content.trim().is_empty() {
+                local_damage.insert(self.set_hidden());
+            } else {
+                local_damage.insert(self.clear_hidden());
+            }
         }
 
         local_damage
@@ -467,10 +474,14 @@ impl AccessibilityNode {
         while let Some(child) = children.pop_front() {
             let child = child.borrow();
             if child.is_hidden() {
+                // Hidden whitespace still separates the words around it.
+                if child.role() == Role::Label && child.value().is_some_and(|v| v.trim().is_empty()) {
+                    text.push(' ');
+                }
                 continue;
             }
             match child.role() {
-                Role::TextRun => {
+                Role::Label => {
                     if let Some(child_text) = child.value() {
                         text.push_str(child_text);
                     }
@@ -482,7 +493,7 @@ impl AccessibilityNode {
                 },
             }
         }
-        Some(text.trim().to_owned())
+        Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
     pub(super) fn print(&self, print_tree: &mut PrintTree, tree: &AccessibilityTree) {
@@ -776,7 +787,10 @@ fn role_from_dom_node(dom_node: &ServoLayoutNode<'_>) -> Role {
                 .unwrap_or(&Role::GenericContainer)
         })
     } else if dom_node.type_id() == Some(LayoutNodeType::Text) {
-        Role::TextRun
+        // A text node is static text: AccessKit's `Label`, whose text is its value. (`TextRun` is
+        // for the runs inside a text container, with per-character data; platform adapters drop a
+        // bare one, so the text never reached screen readers.)
+        Role::Label
     } else {
         Role::GenericContainer
     }
