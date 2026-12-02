@@ -1171,7 +1171,7 @@ impl Fragment {
     ) {
         // NB: The order of painting text components (CSS Text Decoration Module Level 3) is:
         // shadows, underline, overline, text, text-emphasis, and then line-through.
-        let rect = fragment.base.rect().translate(state.origin.to_vector());
+        let mut rect = fragment.base.rect().translate(state.origin.to_vector());
         let mut baseline_origin = rect.origin;
         baseline_origin.y += fragment.font_metrics.ascent;
 
@@ -1180,7 +1180,13 @@ impl Fragment {
             &fragment.glyphs,
             baseline_origin,
             fragment.justification_adjustment,
+            fragment.visible_advance,
         );
+        // Text elided by `text-overflow` gets no decorations either (only horizontal LTR text is
+        // elided, so the inline size is the width).
+        if let Some(visible_advance) = fragment.visible_advance {
+            rect.size.width = rect.size.width.min(visible_advance);
+        }
 
         if builder.glyph_buffer.is_empty() && !fragment.is_empty_for_text_cursor {
             return;
@@ -2521,10 +2527,12 @@ fn collect_glyphs(
     shaped_text_slices: &[Arc<ShapedTextSlice>],
     mut baseline_origin: PhysicalPoint<Au>,
     justification_adjustment: Au,
+    visible_advance: Option<Au>,
 ) -> (Au, bool) {
     glyphs.clear();
     let mut largest_advance = Au::zero();
     let mut entirely_white_space = true;
+    let visible_end = visible_advance.map(|advance| baseline_origin.x + advance);
 
     for shaped_text_slice in shaped_text_slices {
         entirely_white_space &= shaped_text_slice.all_white_space();
@@ -2538,7 +2546,9 @@ fn collect_glyphs(
                 index: glyph.id(),
                 point,
             };
-            glyphs.push(glyph_instance);
+            if visible_end.is_none_or(|end| baseline_origin.x + glyph.advance() <= end) {
+                glyphs.push(glyph_instance);
+            }
 
             if glyph.char_is_word_separator() {
                 baseline_origin.x += justification_adjustment;

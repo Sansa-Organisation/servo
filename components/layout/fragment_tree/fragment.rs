@@ -107,6 +107,10 @@ pub(crate) struct TextFragment {
     /// Whether or not this [`TextFragment`] is an empty fragment added for the
     /// benefit of placing a text cursor on an otherwise empty editable line.
     pub is_empty_for_text_cursor: bool,
+    /// For `text-overflow: ellipsis`: only glyphs that end within this inline advance from the
+    /// start of the fragment are painted (`Some(Au(0))`: none). The ellipsis itself is a separate
+    /// [`TextFragment`]. Layout, hit testing and selection still see the whole text.
+    pub visible_advance: Option<Au>,
 }
 
 #[derive(MallocSizeOf)]

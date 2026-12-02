@@ -105,6 +105,7 @@ use servo_arc::Arc as ServoArc;
 use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits};
 use style::Zero;
 use style::computed_values::line_break::T as LineBreak;
+use style::computed_values::overflow_x::T as OverflowX;
 use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
@@ -114,7 +115,7 @@ use style::values::computed::BaselineShift;
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::generics::font::LineHeight;
 use style::values::specified::box_::BaselineSource;
-use style::values::specified::text::TextAlignKeyword;
+use style::values::specified::text::{TextAlignKeyword, TextOverflowSide};
 use style::values::specified::{AlignmentBaseline, TextAlignLast, TextJustify};
 use text_run::{TextRun, get_font_for_first_font_for_style};
 use unicode_bidi::{BidiInfo, Level};
@@ -1260,6 +1261,8 @@ impl InlineFormattingContextLayout<'_> {
                 self.current_line.cloneable_inline_box_pbm_size.end;
         }
 
+        let text_overflow_ellipsis_edge = self.text_overflow_ellipsis_edge(hanging_white_space);
+
         let (inline_start_position, justification_adjustment) = self
             .calculate_current_line_inline_start_and_justification_adjustment(
                 hanging_white_space,
@@ -1360,6 +1363,7 @@ impl InlineFormattingContextLayout<'_> {
             justification_adjustment,
             is_phantom_line,
             line_to_layout.for_block_level,
+            text_overflow_ellipsis_edge,
         );
 
         if !is_phantom_line {
@@ -1412,6 +1416,32 @@ impl InlineFormattingContextLayout<'_> {
                 fragments,
                 true, /* is_line_box */
             )));
+    }
+
+    /// <https://drafts.csswg.org/css-overflow/#text-overflow>: if the line under construction
+    /// overflows a block container with `text-overflow: ellipsis` (end side) whose inline overflow
+    /// isn't visible, return the inline position of the line's end edge, where the ellipsis has to
+    /// end. Only horizontal left-to-right text is handled for now.
+    fn text_overflow_ellipsis_edge(&self, hanging_white_space: Au) -> Option<Au> {
+        let style = self.containing_block().style;
+        if !matches!(style.get_text().text_overflow.second, TextOverflowSide::Ellipsis) ||
+            style.get_box().overflow_x == OverflowX::Visible ||
+            !style.writing_mode.is_horizontal() ||
+            !style.writing_mode.is_bidi_ltr() ||
+            self.ifc.has_right_to_left_content
+        {
+            return None;
+        }
+        let available_space = self.available_line_space();
+        if self.current_line.inline_position - hanging_white_space <= available_space {
+            return None;
+        }
+        let line_start = self
+            .current_line
+            .placement_among_floats
+            .get()
+            .map_or(Au::zero(), |placement| placement.start_corner.inline);
+        Some(line_start + available_space)
     }
 
     fn available_line_space(&self) -> Au {

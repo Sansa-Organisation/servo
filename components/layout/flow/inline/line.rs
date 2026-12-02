@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use app_units::Au;
 use bitflags::bitflags;
-use fonts::{ShapedTextSlice, TrailingWhiteSpace};
+use fonts::{ShapedTextSlice, ShapedTextSlicer, ShapingOptions, TrailingWhiteSpace};
 use itertools::Either;
 use servo_base::text::Utf32CodeUnits;
 use style::Zero;
@@ -263,6 +263,38 @@ pub(super) struct LineItemLayout<'layout_data, 'layout> {
 
     /// Whether this line contains only a block-level box.
     for_block_level: bool,
+
+    /// `text-overflow: ellipsis` on an overflowing line: where the line ends, and whether the
+    /// ellipsis has been placed (text after it isn't painted).
+    ellipsis: Option<EllipsisState>,
+}
+
+struct EllipsisState {
+    /// Inline position (in the containing block) the ellipsis must end at.
+    edge: Au,
+    placed: bool,
+}
+
+/// Shape the ellipsis for `text-overflow` with the font of the text it replaces: U+2026, or three
+/// full stops if the font has no glyph for it.
+fn shape_ellipsis(info: &FontAndScriptInfo) -> Option<Arc<ShapedTextSlice>> {
+    let font = &info.font_info.font;
+    let options: ShapingOptions = info.into();
+    ["\u{2026}", "..."].into_iter().find_map(|text| {
+        let shaped = font.shape_text(text, &options);
+        if shaped.glyphs().any(|glyph| glyph.id() == 0) {
+            return None;
+        }
+        let characters = shaped.character_count();
+        ShapedTextSlicer::new(shaped).slice_until_character_offset(
+            characters,
+            TrailingWhiteSpace {
+                hangable: Utf32CodeUnits(0),
+                removable: Utf32CodeUnits(0),
+            },
+            false,
+        )
+    })
 }
 
 impl LineItemLayout<'_, '_> {
@@ -274,6 +306,7 @@ impl LineItemLayout<'_, '_> {
         justification_adjustment: Au,
         is_phantom_line: bool,
         for_block_level: bool,
+        text_overflow_ellipsis_edge: Option<Au>,
     ) -> Vec<Fragment> {
         let baseline_offset = effective_block_advance.find_baseline_offset();
         LineItemLayout {
@@ -291,6 +324,10 @@ impl LineItemLayout<'_, '_> {
             justification_adjustment,
             is_phantom_line,
             for_block_level,
+            ellipsis: text_overflow_ellipsis_edge.map(|edge| EllipsisState {
+                edge,
+                placed: false,
+            }),
         }
         .layout(line_items)
     }
@@ -701,6 +738,58 @@ impl LineItemLayout<'_, '_> {
             &self.layout.layout_context.font_context,
         );
 
+        // `text-overflow: ellipsis`: the first run that reaches into the space the ellipsis needs
+        // paints the glyphs that fit and is followed by the ellipsis; runs after it paint nothing.
+        let mut visible_advance = None;
+        let mut ellipsis = None;
+        let pen = self.current_state.parent_offset.inline + self.current_state.inline_advance;
+        if let Some(state) = self.ellipsis.as_mut() {
+            if state.placed {
+                visible_advance = Some(Au::zero());
+            } else if let Some(ellipsis_glyphs) = shape_ellipsis(&text_item.info) {
+                let ellipsis_advance = ellipsis_glyphs.total_advance();
+                let limit = state.edge - ellipsis_advance;
+                if pen + inline_advance > limit {
+                    let visible = (limit - pen).max(Au::zero());
+                    let mut painted = Au::zero();
+                    for glyph in text_item.text.iter().flat_map(|slice| slice.glyphs()) {
+                        if painted + glyph.advance() > visible {
+                            break;
+                        }
+                        painted += glyph.advance();
+                    }
+                    visible_advance = Some(visible);
+                    state.placed = true;
+                    ellipsis = Some((ellipsis_glyphs, ellipsis_advance, painted));
+                }
+            }
+        }
+        let ellipsis = ellipsis.map(|(glyphs, advance, painted)| {
+            let end = text_item.character_range_in_dom_node.end;
+            let fragment = Fragment::Text(Arc::new(TextFragment {
+                base: BaseFragment::new(text_item.base_fragment_info, PhysicalRect::zero()),
+                run_data: text_item.text_fragment_run_data.clone(),
+                font_metrics: font_metrics.clone(),
+                font_key,
+                glyphs: vec![glyphs],
+                justification_adjustment: Au::zero(),
+                character_range_in_dom_node: end..end,
+                is_empty_for_text_cursor: false,
+                visible_advance: None,
+            }));
+            let rect = LogicalRect {
+                start_corner: LogicalVec2 {
+                    inline: start_corner.inline + painted,
+                    block: start_corner.block,
+                },
+                size: LogicalVec2 {
+                    block: font_metrics.line_gap,
+                    inline: advance,
+                },
+            };
+            FragmentAndData::new(fragment, rect)
+        });
+
         self.current_state.inline_advance += inline_advance;
         self.current_state
             .fragments_and_data
@@ -714,9 +803,13 @@ impl LineItemLayout<'_, '_> {
                     justification_adjustment: self.justification_adjustment,
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
+                    visible_advance,
                 })),
                 content_rect,
             ));
+        if let Some(ellipsis) = ellipsis {
+            self.current_state.fragments_and_data.push(ellipsis);
+        }
     }
 
     fn layout_atomic(&mut self, atomic: AtomicLineItem) {
