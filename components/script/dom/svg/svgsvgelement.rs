@@ -15,7 +15,7 @@ use style::attr::AttrValue;
 use style::parser::ParserContext;
 use style::stylesheets::Origin;
 use style::values::specified::LengthPercentage;
-use style_traits::ParsingMode;
+use style_traits::{ParsingMode, ToCss};
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
@@ -44,6 +44,11 @@ pub(crate) struct SVGSVGElement {
     // on each layout and must be invalidated when the subtree changes.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
+    // The element's computed `color` when it was serialized. The serialized root gets it as its
+    // `color` attribute so that `currentColor` inside the image follows the page's CSS; when the
+    // computed color changes, the image is serialized again.
+    #[no_trace]
+    serialized_color: AtomicRefCell<Option<String>>,
 }
 
 impl SVGSVGElement {
@@ -56,6 +61,7 @@ impl SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4(),
             cached_serialized_data_url: Default::default(),
+            serialized_color: Default::default(),
         }
     }
 
@@ -76,6 +82,10 @@ impl SVGSVGElement {
     }
 
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+        // Serializing again (the computed color changed): drop the old image and rasterization.
+        if matches!(*self.cached_serialized_data_url.borrow(), Some(Ok(_))) {
+            self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        }
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -95,6 +105,17 @@ impl SVGSVGElement {
         }
 
         self.process_use_elements(cx, &cloned_node);
+
+        // The image is rendered on its own, without the page's styles: give its root the computed
+        // `color`, so that `currentColor` (as in most icon sets) resolves as it would in the page.
+        let color = self
+            .upcast::<Element>()
+            .style_without_reflow()
+            .map(|style| style.get_inherited_text().slow_clone_color().to_css_string());
+        if let (Some(color), Some(root)) = (&color, cloned_node.downcast::<Element>()) {
+            root.set_attribute(cx, &local_name!("color"), AttrValue::String(color.clone()));
+        }
+        *self.serialized_color.borrow_mut() = color;
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
@@ -189,12 +210,22 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
         let width = element.get_attr_for_layout(&ns!(), &local_name!("width"));
         let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
         let view_box = element.get_attr_for_layout(&ns!(), &local_name!("viewBox"));
-        SVGElementData {
-            source: self
-                .unsafe_get()
-                .cached_serialized_data_url
+        // If the computed color changed since serialization, report the image as not serialized,
+        // so that layout asks for it again (with the new color).
+        let current_color = element.style_data().and_then(|data| {
+            data.element_data
                 .borrow()
-                .clone(),
+                .styles
+                .get_primary()
+                .map(|style| style.get_inherited_text().slow_clone_color().to_css_string())
+        });
+        let source = self.unsafe_get().cached_serialized_data_url.borrow().clone();
+        let source = match source {
+            Some(Ok(_)) if *self.unsafe_get().serialized_color.borrow() != current_color => None,
+            source => source,
+        };
+        SVGElementData {
+            source,
             width,
             height,
             view_box,
