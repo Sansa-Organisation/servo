@@ -1325,6 +1325,12 @@ impl LayoutThread {
         stylist_update
             .invalidation_set
             .process_style(dangerous_root_element, Some(&snapshot_map));
+        // Kroma patch: re-check `:has()` anchors for elements whose state or attributes changed.
+        invalidate_relative_selectors(
+            &self.stylist,
+            &snapshot_map,
+            &_snapshot_setter.elements_with_snapshot,
+        );
 
         if self.previously_highlighted_dom_node.get() != reflow_request.highlighted_dom_node {
             // Need to manually force layout to build a new display list regardless of whether the box tree
@@ -2148,4 +2154,148 @@ struct StylistStylesheetUpdate {
     invalidation_set: StylesheetInvalidationSet,
     /// A list of changes to the set of web fonts.
     changed_web_fonts: WebFontSetDifference,
+}
+
+/// Kroma patch: `:has()` invalidation for state and attribute changes.
+///
+/// Stylo has the machinery (`RelativeSelectorInvalidator`); Gecko drives it from its own glue,
+/// but Servo never called it, so `:has(:checked)`, `:has(.active)` and `:has([open])` kept the
+/// style they had at load when the inner element changed. For every element whose state or
+/// attributes changed since the last restyle, look up the `:has()` dependencies on what changed
+/// (id, classes, other attributes, state bits) and let Stylo invalidate the anchors.
+fn invalidate_relative_selectors(
+    stylist: &Stylist,
+    snapshot_map: &SnapshotMap,
+    elements: &[ServoLayoutElement<'_>],
+) {
+    use selectors::Element as _;
+    use selectors::attr::CaseSensitivity;
+    use style::invalidation::element::element_wrapper::{ElementSnapshot, ElementWrapper, Snapshots};
+    use style::invalidation::element::invalidator::SiblingTraversalMap;
+    use style::invalidation::element::relative_selector::RelativeSelectorInvalidator;
+
+    if elements.is_empty() {
+        return;
+    }
+    let quirks_mode = stylist.quirks_mode();
+    let snapshots = Snapshots::new(snapshot_map);
+    for element in elements {
+        let element = unsafe { element.dangerous_style_element() };
+        let wrapper = ElementWrapper::new(element, &snapshots);
+        let state_changes = wrapper.state_changes();
+        let Some(snapshot) = wrapper.snapshot() else {
+            continue;
+        };
+
+        let mut classes_added = Vec::new();
+        let mut classes_removed = Vec::new();
+        if snapshot.class_changed() {
+            snapshot.each_class(|c| {
+                if !element.has_class(c, CaseSensitivity::CaseSensitive) {
+                    classes_removed.push(c.0.clone());
+                }
+            });
+            element.each_class(|c| {
+                if !snapshot.has_class(c, CaseSensitivity::CaseSensitive) {
+                    classes_added.push(c.0.clone());
+                }
+            });
+        }
+        let (mut id_removed, mut id_added) = (None, None);
+        if snapshot.id_changed() {
+            let (old, new) = (snapshot.id_attr(), element.id());
+            if old != new {
+                id_removed = old;
+                id_added = new;
+            }
+        }
+        let mut attributes = Vec::new();
+        snapshot.each_attr_changed(|name| attributes.push(name.clone()));
+
+        if state_changes.is_empty() &&
+            classes_added.is_empty() &&
+            classes_removed.is_empty() &&
+            id_removed.is_none() &&
+            id_added.is_none() &&
+            attributes.is_empty()
+        {
+            continue;
+        }
+
+        let invalidator = RelativeSelectorInvalidator {
+            element,
+            quirks_mode,
+            snapshots: Some(&snapshots),
+            invalidated: relative_selector_invalidated_at,
+            sibling_traversal_map: SiblingTraversalMap::default(),
+        };
+        invalidator.invalidate_relative_selectors_for_this(
+            stylist,
+            |element, scope, data, quirks_mode, collector| {
+                let map = data.relative_selector_invalidation_map();
+                for id in [id_removed, id_added].into_iter().flatten() {
+                    for dep in map.id_to_selector.get(id, quirks_mode).into_iter().flatten() {
+                        collector.add_dependency(dep, *element, scope);
+                    }
+                }
+                for class in classes_added.iter().chain(classes_removed.iter()) {
+                    for dep in map.class_to_selector.get(class, quirks_mode).into_iter().flatten() {
+                        collector.add_dependency(dep, *element, scope);
+                    }
+                }
+                for name in &attributes {
+                    for dep in map.other_attribute_affecting_selectors.get(name).into_iter().flatten() {
+                        collector.add_dependency(dep, *element, scope);
+                    }
+                }
+                if !state_changes.is_empty() {
+                    map.state_affecting_selectors.lookup_with_additional(
+                        *element,
+                        quirks_mode,
+                        id_removed,
+                        &classes_removed,
+                        state_changes,
+                        |dependency| {
+                            if dependency.state.intersects(state_changes) {
+                                collector.add_dependency(&dependency.dep, *element, scope);
+                            }
+                            true
+                        },
+                    );
+                }
+            },
+        );
+    }
+}
+
+/// Called for each `:has()` anchor Stylo invalidated (the restyle hint is already on its data):
+/// make sure the style traversal reaches it. An anchor can be an earlier sibling of the changed
+/// element, which the changed element's own dirty bits don't lead to.
+fn relative_selector_invalidated_at(
+    element: ServoDangerousStyleElement<'_>,
+    result: &style::invalidation::element::invalidator::InvalidationResult,
+) {
+    fn mark_ancestors(element: ServoDangerousStyleElement<'_>) {
+        let mut current = element.traversal_parent();
+        while let Some(parent) = current {
+            unsafe { parent.set_dirty_descendants() };
+            current = parent.traversal_parent();
+        }
+    }
+    if result.has_invalidated_siblings() {
+        // Later siblings may change too: restyle everything under the parent.
+        if let Some(parent) = element.traversal_parent() {
+            if let Some(mut data) = parent.mutate_data() {
+                data.hint.insert(RestyleHint::restyle_subtree());
+            }
+            mark_ancestors(parent);
+        }
+        return;
+    }
+    if result.has_invalidated_descendants() {
+        unsafe { element.set_dirty_descendants() };
+    }
+    if result.has_invalidated_self() || result.has_invalidated_descendants() {
+        mark_ancestors(element);
+    }
 }
