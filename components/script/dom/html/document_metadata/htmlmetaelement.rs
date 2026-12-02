@@ -6,7 +6,6 @@ use std::str::FromStr;
 
 use content_security_policy::{Policy, PolicyDisposition, PolicySource};
 use dom_struct::dom_struct;
-use embedder_traits::Theme;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
@@ -15,7 +14,9 @@ use paint_api::viewport_description::ViewportDescription;
 use script_bindings::dom::UnrootedDom;
 use servo_config::pref;
 use style::str::HTML_SPACE_CHARACTERS;
+use style::values::specified::color::ColorSchemeFlags;
 
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLMetaElementBinding::HTMLMetaElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -28,7 +29,7 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlheadelement::HTMLHeadElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{BindContext, Node, NodeTraits, UnbindContext};
+use crate::dom::node::{BindContext, Node, NodeDamage, NodeTraits, UnbindContext};
 
 #[dom_struct]
 pub(crate) struct HTMLMetaElement {
@@ -189,18 +190,29 @@ impl HTMLMetaElement {
                 // component values given the value of element's content attribute.
                 // Step 2.2. If parsed is a valid CSS 'color-scheme' property value,
                 // then return parsed.
-                // TODO: Allow for more different themes than the ones that embedders can set
-                if content.eq_ignore_ascii_case("dark") {
-                    Some(Theme::Dark)
-                } else if content.eq_ignore_ascii_case("light") {
-                    Some(Theme::Light)
-                } else {
-                    // Step 3. Return null.
-                    None
+                let mut bits = ColorSchemeFlags::empty();
+                for keyword in content.split_ascii_whitespace() {
+                    match keyword.to_ascii_lowercase().as_str() {
+                        "light" => bits.insert(ColorSchemeFlags::LIGHT),
+                        "dark" => bits.insert(ColorSchemeFlags::DARK),
+                        "only" => bits.insert(ColorSchemeFlags::ONLY),
+                        _ => {},
+                    }
                 }
+                // Step 3. Return null.
+                bits.intersects(ColorSchemeFlags::LIGHT | ColorSchemeFlags::DARK)
+                    .then_some(bits)
             });
 
-        doc.set_theme(new_theme);
+        // The page's supported color schemes are the root's `color-scheme` unless a stylesheet
+        // sets one (a presentational hint on the root). They don't change `prefers-color-scheme`,
+        // which stays the user's preference.
+        let bits = new_theme.map_or(0, |bits| bits.bits());
+        if doc.set_page_color_schemes(bits) &&
+            let Some(root) = doc.GetDocumentElement()
+        {
+            root.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-meta-http-equiv-content-security-policy>

@@ -1671,6 +1671,12 @@ impl LayoutThread {
             },
         };
 
+        let dark_canvas_color = fragment_tree.root_box_fragment().and_then(|root| {
+            let root = root.with_style();
+            self.device()
+                .dark_canvas_color(root.style().get_inherited_ui().color_scheme.bits)
+        });
+
         let built_display_list = DisplayListBuilder::build(
             stacking_context_tree,
             fragment_tree,
@@ -1681,6 +1687,7 @@ impl LayoutThread {
             paint_timing_handler,
             reflow_statistics,
             reflow_request.frame_focused,
+            dark_canvas_color,
         );
 
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;

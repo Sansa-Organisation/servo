@@ -96,6 +96,10 @@ static UNFOCUSED_SELECTION_COLOR: LazyLock<AbsoluteColor> =
     LazyLock::new(|| AbsoluteColor::srgb_legacy(200, 200, 200, 1.0));
 
 pub(crate) struct DisplayListBuilder<'a> {
+    /// The `Canvas` color of the root element's color scheme when that is dark: painted when the
+    /// page has no background of its own, instead of the (light) shell background.
+    dark_canvas_color: Option<AbsoluteColor>,
+
     /// The [`FragmentTree`] that we are building a display list for.
     fragment_tree: &'a FragmentTree,
 
@@ -206,6 +210,7 @@ impl DisplayListBuilder<'_> {
         paint_timing_handler: &mut PaintTimingHandler,
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
+        dark_canvas_color: Option<AbsoluteColor>,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
@@ -236,6 +241,7 @@ impl DisplayListBuilder<'_> {
 
         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
         let mut builder = DisplayListBuilder {
+            dark_canvas_color,
             fragment_tree,
             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
             webrender_display_list_builder: &mut webrender_display_list_builder,
@@ -1057,12 +1063,6 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             }
         };
 
-        // This can happen if the root fragment does not have a `<body>` child (either because it is
-        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
-        if source_style.background_is_transparent() {
-            return;
-        }
-
         // The painting area is theoretically the infinite 2D plane,
         // but we need a rectangle with finite coordinates.
         //
@@ -1074,6 +1074,19 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .initial_containing_block
             .union(&self.fragment_tree.scrollable_overflow())
             .to_webrender();
+
+        // This can happen if the root fragment does not have a `<body>` child (either because it is
+        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
+        if source_style.background_is_transparent() {
+            // A page in a dark color scheme gets that scheme's canvas color.
+            // <https://drafts.csswg.org/css-color-adjust/#color-scheme-effect>
+            if let Some(canvas_color) = self.dark_canvas_color {
+                let common = self.common_properties(state, painting_area, &source_style);
+                self.wr()
+                    .push_rect(&common, painting_area, rgba(canvas_color));
+            }
+            return;
+        }
 
         let background_color =
             source_style.resolve_color(&source_style.get_background().background_color);

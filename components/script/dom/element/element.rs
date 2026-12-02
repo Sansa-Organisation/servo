@@ -1278,6 +1278,17 @@ impl<'dom> LayoutDom<'dom, Element> {
                 .push(declaration, Importance::Normal);
         };
 
+        // <https://html.spec.whatwg.org/multipage/#meta-color-scheme>: the page's supported color
+        // schemes, unless a stylesheet sets the root's `color-scheme`.
+        if self.is_root() {
+            let bits = document.page_color_schemes_for_layout();
+            if bits != 0 {
+                push(PropertyDeclaration::ColorScheme(specified::ColorScheme::from_bits(
+                    specified::color::ColorSchemeFlags::from_bits_retain(bits),
+                )));
+            }
+        }
+
         // TODO(xiaochengh): This is probably not enough. When the root element doesn't have a `lang`,
         // we should check the browser settings and system locale.
         if let Some(lang) = self.get_lang_attr_val_for_layout() {

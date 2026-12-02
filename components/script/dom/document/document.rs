@@ -796,6 +796,12 @@ pub(crate) struct Document {
     #[no_trace]
     theme: Cell<Option<Theme>>,
 
+    /// The page's supported color schemes from `<meta name=color-scheme>`
+    /// (`style::values::specified::color::ColorSchemeFlags` bits; 0: none). The root element
+    /// gets them as a presentational hint.
+    /// <https://html.spec.whatwg.org/multipage/#meta-color-scheme>
+    page_color_schemes: Cell<u8>,
+
     /// A theme override provided by devtools.
     #[no_trace]
     theme_override: Cell<Option<Theme>>,
@@ -4117,6 +4123,10 @@ impl<'dom> LayoutDom<'dom, Document> {
     pub(crate) fn default_language_for_layout(&self) -> AtomicRef<'dom, Option<String>> {
         self.unsafe_get().default_language.borrow()
     }
+
+    pub(crate) fn page_color_schemes_for_layout(&self) -> u8 {
+        self.unsafe_get().page_color_schemes.get()
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/#is-a-registrable-domain-suffix-of-or-is-equal-to
@@ -4387,6 +4397,7 @@ impl Document {
             image_cache,
             history: Default::default(),
             theme: Default::default(),
+            page_color_schemes: Default::default(),
             theme_override: Default::default(),
             default_language: Default::default(),
             window_detached: Default::default(),
@@ -5582,6 +5593,12 @@ impl Document {
     pub(crate) fn set_theme(&self, new_theme: Option<Theme>) {
         self.theme.set(new_theme);
         self.window.refresh_theme();
+    }
+
+    /// Set the page's supported color schemes (`<meta name=color-scheme>`). Returns whether
+    /// they changed.
+    pub(crate) fn set_page_color_schemes(&self, bits: u8) -> bool {
+        self.page_color_schemes.replace(bits) != bits
     }
 
     pub(crate) fn theme_override(&self) -> Option<Theme> {
