@@ -463,8 +463,14 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.namespace()
     }
 
-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
-        todo!();
+    /// Kroma patch: the content-box size layout recorded for this container
+    /// (`layout_dom::container_sizes`); stock Servo 0.8 had `todo!()` here.
+    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
+        if display.is_contents() || display.is_none() {
+            return Size2D::new(None, None);
+        }
+        let (width, height) = super::container_sizes::get(self.as_node().opaque().0);
+        Size2D::new(width, height)
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {

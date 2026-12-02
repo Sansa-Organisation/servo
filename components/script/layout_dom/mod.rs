@@ -19,6 +19,7 @@
 //! will race and cause spurious thread failure. (Note that I do not believe these races are
 //! exploitable, but they'll result in brokenness nonetheless.)
 
+pub mod container_sizes;
 mod iterators;
 mod servo_dangerous_style_document;
 mod servo_dangerous_style_element;

@@ -72,6 +72,12 @@ impl<'dom> ServoLayoutNode<'dom> {
         unsafe { LayoutDom::from_trusted_node_address(*address) }.into()
     }
 
+    /// Kroma patch: the address of this node, the inverse of [`Self::new`] (layout uses it to
+    /// restyle from the root when container query sizes change).
+    pub fn trusted_node_address(&self) -> TrustedNodeAddress {
+        TrustedNodeAddress(self.node.unsafe_get() as *const Node as *const std::ffi::c_void)
+    }
+
     /// Get the first child of this node.
     ///
     /// # Safety

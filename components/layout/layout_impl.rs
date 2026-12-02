@@ -182,6 +182,9 @@ pub struct LayoutThread {
     /// layout trees remain the same.
     need_new_display_list: Cell<bool>,
 
+    /// Kroma patch: the size containers recorded after the last layout (container queries).
+    kroma_container_nodes: RefCell<rustc_hash::FxHashSet<usize>>,
+
     /// Whether or not cumulative containing blocks offsets have been set into the
     /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
     /// construction, but if a layout query needs these value beforehand, they are
@@ -904,6 +907,7 @@ impl LayoutThread {
             device_has_changed: false,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
+            kroma_container_nodes: Default::default(),
             need_new_stacking_context_tree: Cell::new(false),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
@@ -1137,7 +1141,7 @@ impl LayoutThread {
                 .map(|accessibility| std::mem::take(&mut accessibility.damage)),
         );
 
-        let (mut reflow_phases_run, iframe_sizes, changed_web_fonts) = self
+        let (mut reflow_phases_run, mut iframe_sizes, changed_web_fonts) = self
             .restyle_and_build_trees(
                 &mut reflow_request,
                 document,
@@ -1145,6 +1149,34 @@ impl LayoutThread {
                 &image_resolver,
                 accessibility_damage.as_mut(),
             );
+
+        // Kroma patch: container queries. Style evaluated them against the sizes from the
+        // previous layout; if a container's size changed, restyle its contents and lay out again
+        // (at most twice, so a query that flips its own container's size can't loop).
+        let mut changed_containers = self.kroma_record_container_sizes();
+        let mut container_rounds = 0;
+        while !changed_containers.is_empty() && container_rounds < 2 {
+            container_rounds += 1;
+            let style_root = unsafe { root_element.dangerous_style_element() };
+            if !kroma_restyle_containers(style_root, &changed_containers) {
+                break;
+            }
+            let Some(restyle) = reflow_request.restyle.as_mut() else {
+                break;
+            };
+            restyle.dirty_root = Some(root_element.as_node().trusted_node_address());
+            restyle.stylesheets_changed = false;
+            let (phases, more_iframe_sizes, _) = self.restyle_and_build_trees(
+                &mut reflow_request,
+                document,
+                root_element,
+                &image_resolver,
+                accessibility_damage.as_mut(),
+            );
+            reflow_phases_run.insert(phases);
+            iframe_sizes.extend(more_iframe_sizes);
+            changed_containers = self.kroma_record_container_sizes();
+        }
 
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
@@ -2298,4 +2330,74 @@ fn relative_selector_invalidated_at(
     if result.has_invalidated_self() || result.has_invalidated_descendants() {
         mark_ancestors(element);
     }
+}
+
+impl LayoutThread {
+    /// Kroma patch: record every size container's content-box size from the new fragment tree
+    /// (`script::layout_dom::container_sizes`, read by `query_container_size`), and return the
+    /// containers whose size differs from what style evaluated their queries against.
+    fn kroma_record_container_sizes(&self) -> Vec<usize> {
+        use script::layout_dom::container_sizes;
+        use crate::fragment_tree::Fragment;
+        use style::values::specified::box_::ContainerType;
+
+        let mut now: Vec<(usize, container_sizes::ContainerSize)> = Vec::new();
+        if let Some(tree) = &*self.fragment_tree.borrow() {
+            tree.find(|fragment, _, _| {
+                if let Fragment::Box(fragment) | Fragment::Float(fragment) = fragment &&
+                    let Some(tag) = fragment.base.tag &&
+                    tag.pseudo_element_chain.is_empty()
+                {
+                    let container_type = fragment.style().get_box().container_type;
+                    if container_type.is_size_container_type() {
+                        let size = fragment.content_rect().size;
+                        let height = container_type
+                            .contains(ContainerType::SIZE)
+                            .then_some(size.height);
+                        now.push((tag.node.0, (Some(size.width), height)));
+                    }
+                }
+                None::<()>
+            });
+        }
+        let current: rustc_hash::FxHashSet<usize> = now.iter().map(|(node, _)| *node).collect();
+        let mut previous = self.kroma_container_nodes.borrow_mut();
+        let removed: Vec<usize> = previous.difference(&current).copied().collect();
+        let changed: Vec<usize> = now
+            .iter()
+            .filter(|(node, size)| container_sizes::get(*node) != *size)
+            .map(|(node, _)| *node)
+            .collect();
+        container_sizes::update(removed, now);
+        *previous = current;
+        changed
+    }
+}
+
+/// Kroma patch: mark the containers `changed` (by `OpaqueNode` value) for a restyle of their
+/// subtrees, so their `@container` rules are evaluated again; returns whether any was found.
+fn kroma_restyle_containers(root: ServoDangerousStyleElement<'_>, changed: &[usize]) -> bool {
+    let changed: rustc_hash::FxHashSet<usize> = changed.iter().copied().collect();
+    let mut found = false;
+    let mut stack = vec![root];
+    while let Some(element) = stack.pop() {
+        if changed.contains(&element.as_node().opaque().0) {
+            if let Some(mut data) = element.mutate_data() {
+                data.hint.insert(RestyleHint::RESTYLE_DESCENDANTS);
+                found = true;
+            }
+            unsafe { element.set_dirty_descendants() };
+            let mut current = element.traversal_parent();
+            while let Some(parent) = current {
+                unsafe { parent.set_dirty_descendants() };
+                current = parent.traversal_parent();
+            }
+        }
+        for child in element.traversal_children() {
+            if let Some(child) = child.as_element() {
+                stack.push(child);
+            }
+        }
+    }
+    found
 }

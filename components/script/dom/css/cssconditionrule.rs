@@ -13,6 +13,7 @@ use super::cssgroupingrule::CSSGroupingRule;
 use super::cssmediarule::CSSMediaRule;
 use super::cssstylesheet::CSSStyleSheet;
 use super::csssupportsrule::CSSSupportsRule;
+use super::csscontainerrule::CSSContainerRule;
 use crate::dom::bindings::codegen::Bindings::CSSConditionRuleBinding::CSSConditionRuleMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
@@ -65,6 +66,8 @@ impl CSSConditionRuleMethods<crate::DomTypeHolder> for CSSConditionRule {
         if let Some(rule) = self.downcast::<CSSMediaRule>() {
             rule.get_condition_text()
         } else if let Some(rule) = self.downcast::<CSSSupportsRule>() {
+            rule.get_condition_text()
+        } else if let Some(rule) = self.downcast::<CSSContainerRule>() {
             rule.get_condition_text()
         } else {
             unreachable!()
