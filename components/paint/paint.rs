@@ -615,7 +615,9 @@ impl Paint {
     fn collect_memory_report(&self, sender: profile_traits::mem::ReportsChan) {
         let mut memory_report = MemoryReport::default();
         for painter in &self.painters {
-            memory_report += painter.borrow().report_memory();
+            let painter = painter.borrow();
+            memory_report += painter.report_memory();
+            memory_report += painter.report_renderer_memory();
         }
 
         let mut reports = vec![
@@ -635,6 +637,26 @@ impl Paint {
                 size: memory_report.display_list,
             },
         ];
+        // The rest of WebRender's report: CPU caches, then GPU memory (textures and buffers).
+        let m = &memory_report;
+        let more: [(&str, usize, ReportKind); 11] = [
+            ("rasterized-blobs", m.rasterized_blobs, ReportKind::ExplicitJemallocHeapSize),
+            ("clip-stores", m.clip_stores + m.hit_testers, ReportKind::ExplicitJemallocHeapSize),
+            ("render-tasks", m.render_tasks + m.frame_allocator, ReportKind::ExplicitJemallocHeapSize),
+            ("upload-staging", m.upload_staging_memory, ReportKind::ExplicitJemallocHeapSize),
+            ("gpu/render-targets", m.render_target_textures + m.depth_target_textures, ReportKind::ExplicitNonHeapSize),
+            ("gpu/texture-cache", m.atlas_textures + m.standalone_textures + m.texture_cache_structures, ReportKind::ExplicitNonHeapSize),
+            ("gpu/picture-tiles", m.picture_tile_textures, ReportKind::ExplicitNonHeapSize),
+            ("gpu/vertex-data", m.vertex_data_textures, ReportKind::ExplicitNonHeapSize),
+            ("gpu/uploads", m.texture_upload_pbos + m.upload_staging_textures, ReportKind::ExplicitNonHeapSize),
+            ("gpu/swap-chain", m.swap_chain, ReportKind::ExplicitNonHeapSize),
+            ("gpu/external-textures", m.render_texture_hosts, ReportKind::ExplicitNonHeapSize),
+        ];
+        for (name, size, kind) in more {
+            let mut path = path!["webrender"];
+            path.extend(name.split('/').map(str::to_owned));
+            reports.push(Report { path, kind, size });
+        }
 
         perform_memory_report(|ops| {
             let scroll_trees_memory_usage = self

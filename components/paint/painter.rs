@@ -906,6 +906,15 @@ impl Painter {
             .report_memory(MallocSizeOfOps::new(servo_allocator::usable_size, None))
     }
 
+    /// The renderer's share: GPU textures (render targets, the texture cache, picture tiles,
+    /// vertex data, upload buffers) and render task memory. Reads sizes it keeps itself; no GL.
+    pub(crate) fn report_renderer_memory(&self) -> MemoryReport {
+        self.webrender_renderer
+            .as_ref()
+            .map(|renderer| renderer.report_memory(std::ptr::null_mut()))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn change_running_animations_state(
         &mut self,
         webview_id: WebViewId,
