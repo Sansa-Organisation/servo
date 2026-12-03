@@ -2,10 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-// skip-unless CARGO_FEATURE_TESTBINDING
-
 // This interface is entirely internal to Servo, and should not be accessible to
-// web pages.
+// web pages. It is compiled in so that embedders can test their crash handling, but
+// stays hidden unless the `dom_servo_helpers_enabled` preference is set.
 
 [Exposed=(Window,Worker), Pref="dom_servo_helpers_enabled"]
 namespace ServoTestUtils {
