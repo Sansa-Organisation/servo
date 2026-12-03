@@ -245,6 +245,11 @@ pub struct LayoutThread {
     /// See [Layout::force_accessibility_update()].
     force_accessibility_update_if_active: Cell<bool>,
 
+    /// Kroma patch: a layout ran without updating the accessibility tree (a layout query, such as
+    /// `offsetHeight` or the focusability check in `focus()`). Its layout changes are consumed, so
+    /// the next accessibility update rechecks the whole tree instead of missing them.
+    accessibility_layout_missed: Cell<bool>,
+
     /// Accessibility action requests which have arrived from assistive technology since the last
     /// reflow, in chronological order.
     /// This will be `None` unless [`Self::accessibility_active`] is true.
@@ -923,6 +928,7 @@ impl LayoutThread {
             accessibility_active: Cell::new(false),
             accessibility_tree: Default::default(),
             force_accessibility_update_if_active: Cell::new(false),
+            accessibility_layout_missed: Cell::new(false),
             pending_accessibility_actions: RefCell::new(vec![]),
             web_font_finished_loading_callback: Arc::new(web_font_finished_loading_callback)
                 as StylesheetWebFontLoadFinishedCallback,
@@ -1140,6 +1146,16 @@ impl LayoutThread {
                 .as_mut()
                 .map(|accessibility| std::mem::take(&mut accessibility.damage)),
         );
+        // Kroma patch: catch up on layout changes an earlier query-only layout consumed.
+        if let Some(map) = accessibility_damage.as_mut() &&
+            self.accessibility_layout_missed.replace(false)
+        {
+            let root = root_element.as_node();
+            map.entry(root.opaque())
+                .or_insert((root, AccessibilityDamage::empty()))
+                .1
+                .insert(AccessibilityDamage::Layout);
+        }
 
         let (mut reflow_phases_run, mut iframe_sizes, changed_web_fonts) = self
             .restyle_and_build_trees(
@@ -1176,6 +1192,13 @@ impl LayoutThread {
             reflow_phases_run.insert(phases);
             iframe_sizes.extend(more_iframe_sizes);
             changed_containers = self.kroma_record_container_sizes();
+        }
+
+        if accessibility_damage.is_none() &&
+            reflow_phases_run.contains(ReflowPhasesRun::RanLayout) &&
+            self.accessibility_tree.borrow().is_some()
+        {
+            self.accessibility_layout_missed.set(true);
         }
 
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
