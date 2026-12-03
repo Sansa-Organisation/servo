@@ -760,6 +760,34 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         Ok(())
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-draggable>
+    fn Draggable(&self) -> bool {
+        let element = self.as_element();
+        match element
+            .get_attribute_string_value(&local_name!("draggable"))
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("true") => true,
+            Some("false") => false,
+            // The auto state: images, and links with an href, are draggable by default.
+            _ => {
+                self.is::<crate::dom::html::htmlimageelement::HTMLImageElement>() ||
+                    (self.is::<crate::dom::html::htmlanchorelement::HTMLAnchorElement>() &&
+                        element.has_attribute(&local_name!("href")))
+            },
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-draggable>
+    fn SetDraggable(&self, cx: &mut JSContext, value: bool) {
+        self.as_element().set_string_attribute(
+            cx,
+            &local_name!("draggable"),
+            DOMString::from_static(if value { "true" } else { "false" }),
+        );
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-translate>
     fn Translate(&self) -> bool {
         self.as_element().is_translate_enabled()

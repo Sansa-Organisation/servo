@@ -88,6 +88,13 @@ impl DataTransfer {
         Self::new_with_proto(cx, window, None, data_store)
     }
 
+    /// Set `dropEffect` and `effectAllowed` before a drag-and-drop event is fired:
+    /// <https://html.spec.whatwg.org/multipage/#fire-a-dnd-event>.
+    pub(crate) fn set_effects(&self, drop_effect: &str, effect_allowed: &str) {
+        *self.drop_effect.borrow_mut() = DOMString::from(drop_effect).traced();
+        *self.effect_allowed.borrow_mut() = DOMString::from(effect_allowed).traced();
+    }
+
     pub(crate) fn data_store(&self) -> Option<Ref<'_, DragDataStore>> {
         Ref::filter_map(self.data_store.borrow(), |data_store| data_store.as_ref()).ok()
     }
@@ -134,7 +141,7 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
             .is_some_and(|data_store| data_store.mode() == Mode::ReadWrite) &&
             VALID_EFFECTS_ALLOWED.contains(&&*value.str())
         {
-            *self.drop_effect.borrow_mut() = value.traced();
+            *self.effect_allowed.borrow_mut() = value.traced();
         }
     }
 

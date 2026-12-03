@@ -82,6 +82,7 @@ use crate::dom::types::{
 };
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
 use crate::drag::drag_gesture::DragGesture;
+use crate::drag::html_drag::{DragMove, HtmlDragState, draggable_element_for_press};
 use crate::navigation::navigate;
 use crate::realms::enter_auto_realm;
 
@@ -257,6 +258,8 @@ pub(crate) struct DocumentEventHandler {
     /// The current drag gesture, if one exists. Events that affect this drag
     /// gesture will be forwarded to it.
     drag_gesture: DomRefCell<Option<DragGesture>>,
+    /// The HTML drag and drop operation of this document, if a `draggable` element was pressed.
+    html_drag: HtmlDragState,
 }
 
 impl DocumentEventHandler {
@@ -284,6 +287,7 @@ impl DocumentEventHandler {
             pending_pointer_capture: Default::default(),
             pointer_capture_target: Default::default(),
             drag_gesture: Default::default(),
+            html_drag: Default::default(),
         }
     }
 
@@ -511,6 +515,7 @@ impl DocumentEventHandler {
         input_event: &ConstellationInputEvent,
         mouse_leave_event: &MouseLeftViewportEvent,
     ) {
+        self.html_drag.mouse_left(cx, &self.window);
         if let Some(current_hover_target) = self.current_hover_target.get() {
             let current_hover_target = current_hover_target.upcast::<Node>();
             for element in current_hover_target
@@ -677,6 +682,22 @@ impl DocumentEventHandler {
         else {
             return;
         };
+
+        // HTML drag and drop: while a drag is in progress, the page sees drag events instead of
+        // mouse events. <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
+        match self
+            .html_drag
+            .mouse_moved(cx, &self.window, &hit_test_result, input_event)
+        {
+            DragMove::None => {},
+            DragMove::Started(source) => {
+                *self.drag_gesture.borrow_mut() = None;
+                self.cancel_pointer_for_drag(cx, &source, &hit_test_result, input_event);
+                self.html_drag.update(cx, &self.window, &hit_test_result);
+                return;
+            },
+            DragMove::Dragging => return,
+        }
 
         {
             let mut maybe_drag_gesture = self.drag_gesture.borrow_mut();
@@ -976,6 +997,37 @@ impl DocumentEventHandler {
     ) {
         let is_compatibility_event_for_touch = input_event.is_compatibility_event_for_touch();
 
+        // During an HTML drag, buttons don't produce mouse events: releasing the primary button
+        // drops (or fails), and no `mouseup` or `click` follows.
+        if self.html_drag.is_dragging() {
+            if mouse_button_event.action == MouseButtonAction::Up {
+                self.unset_active_element(cx.no_gc());
+                self.mouse_button_state
+                    .set(input_event.pressed_mouse_buttons);
+                self.button_click_state
+                    .safe_borrow_mut(cx.no_gc())
+                    .take_last_mouse_button_down_point(mouse_button_event.button);
+                if mouse_button_event.button == MouseButton::Primary {
+                    match self
+                        .window
+                        .hit_test_from_input_event(HitTestFlags::empty(), input_event)
+                    {
+                        Some(hit_test_result) => self.html_drag.mouse_released(
+                            cx,
+                            &self.window,
+                            &hit_test_result,
+                            input_event,
+                        ),
+                        None => self.html_drag.cancel(cx, &self.window),
+                    }
+                }
+            }
+            return;
+        }
+        if mouse_button_event.action == MouseButtonAction::Up {
+            self.html_drag.disarm_if_not_started();
+        }
+
         {
             let mut maybe_drag_gesture = self.drag_gesture.borrow_mut();
             if maybe_drag_gesture
@@ -1147,7 +1199,19 @@ impl DocumentEventHandler {
                 // If neither the `mousedown` nor the `pointerdown` event had `preventDefault()`
                 // called on them, call the default mousdown handler on retargeted node
                 // (`mouse_event.target` is mutated by `dispatch` above).
-                if result &&
+                //
+                // Pressing a `draggable` element arms an HTML drag instead of starting a text
+                // selection.
+                let drag_source = (result &&
+                    pointer_event_result &&
+                    !is_compatibility_event_for_touch &&
+                    mouse_button_event.button == MouseButton::Primary)
+                    .then(|| draggable_element_for_press(&hit_test_result.node))
+                    .flatten();
+                if let Some(drag_source) = drag_source {
+                    self.html_drag
+                        .arm(&drag_source, &hit_test_result, input_event);
+                } else if result &&
                     pointer_event_result &&
                     let Some(node) = mouse_event
                         .upcast::<Event>()
@@ -1787,6 +1851,15 @@ impl DocumentEventHandler {
         cx: &mut JSContext,
         keyboard_event: EmbedderKeyboardEvent,
     ) -> InputEventResult {
+        // During an HTML drag, keys go to the drag: Escape cancels it, and the page sees none.
+        if self.html_drag.is_dragging() {
+            if keyboard_event.event.state == KeyState::Down &&
+                keyboard_event.event.key == Key::Named(NamedKey::Escape)
+            {
+                self.html_drag.cancel(cx, &self.window);
+            }
+            return InputEventResult::Consumed;
+        }
         let target = &self.target_for_events_following_focus();
         let keyevent = KeyboardEvent::new_with_platform_keyboard_event(
             cx,
@@ -2867,6 +2940,34 @@ impl DocumentEventHandler {
             new_target,
             Some(old_target),
         );
+    }
+
+    /// A drag started: the pointer stream ends with `pointercancel`, and capture is released.
+    /// <https://w3c.github.io/pointerevents/#suppressing-a-pointer-event-stream>
+    fn cancel_pointer_for_drag(
+        &self,
+        cx: &mut JSContext,
+        source: &Element,
+        hit_test_result: &HitTestResult,
+        input_event: &ConstellationInputEvent,
+    ) {
+        let pointer_id = PointerId::Mouse as i32;
+        let target = self
+            .get_pointer_capture_target(pointer_id)
+            .unwrap_or_else(|| DomRoot::from_ref(source));
+        let mouse_event = MouseEvent::new_for_platform_motion_event(
+            cx,
+            &self.window,
+            FireMouseEventType::Move,
+            hit_test_result,
+            input_event,
+        );
+        mouse_event
+            .to_pointer_event(cx, "pointercancel".into())
+            .upcast::<Event>()
+            .fire(cx, target.upcast());
+        self.implicit_release_pointer_capture(cx, pointer_id, "mouse", true);
+        self.mouse_button_state.set(MouseButtons::empty());
     }
 
     /// Implicitly release pointer capture when pointer is lifted or canceled.
