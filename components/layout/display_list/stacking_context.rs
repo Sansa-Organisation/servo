@@ -12,7 +12,7 @@ use euclid::{Point2D, Rect, SideOffsets2D, Size2D};
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::{
     AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
-    ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
+    AxesOverscrollContainment, ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
 };
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
@@ -22,6 +22,7 @@ use style::Zero;
 use style::color::AbsoluteColor;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::position::T as ComputedPosition;
+use style::values::computed::OverscrollBehavior;
 use style::computed_values::text_decoration_style::T as TextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
 use style::values::computed::angle::Angle;
@@ -337,6 +338,7 @@ impl StackingContextTree {
         clip_rect: LayoutRect,
         scroll_sensitivity: AxesScrollSensitivity,
         touch_action: TouchAction,
+        contains_overscroll: AxesOverscrollContainment,
     ) -> ScrollTreeNodeId {
         self.paint_info.scroll_tree.add_scroll_tree_node(
             Some(parent_scroll_node_id),
@@ -348,6 +350,7 @@ impl StackingContextTree {
                 touch_action,
                 offset: LayoutVector2D::zero(),
                 offset_changed: Cell::new(false),
+                contains_overscroll,
             }),
         )
     }
@@ -1181,6 +1184,10 @@ impl BoxFragmentWithStyle<'_> {
             scroll_frame_rect,
             sensitivity,
             touch_action,
+            AxesOverscrollContainment {
+                x: style.get_box().overscroll_behavior_x != OverscrollBehavior::Auto,
+                y: style.get_box().overscroll_behavior_y != OverscrollBehavior::Auto,
+            },
         );
 
         Some(OverflowFrameData {

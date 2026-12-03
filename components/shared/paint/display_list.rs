@@ -249,6 +249,18 @@ pub struct ScrollableNodeInfo {
     /// Whether or not the scroll offset of this node has changed and it needs it's
     /// cached transformations invalidated.
     pub offset_changed: Cell<bool>,
+
+    /// `overscroll-behavior` other than `auto` on each axis: a scroll this node can't take on
+    /// that axis isn't passed on to its ancestors.
+    /// <https://drafts.csswg.org/css-overscroll-1/#scroll-chaining-and-boundary-default-actions>
+    pub contains_overscroll: AxesOverscrollContainment,
+}
+
+/// Per axis, whether a scroll node stops scroll chaining (`overscroll-behavior: contain | none`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct AxesOverscrollContainment {
+    pub x: bool,
+    pub y: bool,
 }
 
 impl ScrollableNodeInfo {
@@ -543,6 +555,19 @@ impl ScrollTree {
             let result = node.scroll(scroll_location, context);
             if result.is_some() {
                 return result;
+            }
+            // `overscroll-behavior: contain | none`: don't chain on the axes this scroll is on.
+            if let SpatialTreeNodeInfo::Scroll(info) = &node.info {
+                let contained = info.contains_overscroll;
+                let stops = match scroll_location {
+                    ScrollLocation::Delta(delta) => {
+                        (delta.x != 0.0 && contained.x) || (delta.y != 0.0 && contained.y)
+                    },
+                    ScrollLocation::Start | ScrollLocation::End => contained.y,
+                };
+                if stops {
+                    return None;
+                }
             }
             node.parent
         };
@@ -1103,6 +1128,7 @@ impl PaintDisplayListInfo {
                 touch_action: TouchAction::Auto,
                 offset: LayoutVector2D::zero(),
                 offset_changed: Cell::new(false),
+                contains_overscroll: Default::default(),
             }),
         );
 
