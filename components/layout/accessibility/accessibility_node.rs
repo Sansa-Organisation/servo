@@ -26,6 +26,7 @@ use web_atoms::{LocalName, local_name, ns};
 use webrender_api::units::LayoutVector2D;
 
 use super::accessibility_tree::{AccessibilityTree, AccessibilityUpdate, TreeChange};
+use super::text_runs::{FieldTextRun, field_text_runs, selection_in_utf16};
 use crate::ArcRefCell;
 use crate::accessibility::AccessibilityContext;
 use crate::cell::WeakRefCell;
@@ -107,6 +108,9 @@ pub(super) struct AccessibilityNode {
     labelled_by_reference: bool,
     /// `aria-hidden="true"`: hidden from assistive technology like `display: none` content.
     aria_hidden: bool,
+    /// A text field's text as text runs, for moving through it by character, word and line. They
+    /// aren't nodes of this tree: they are sent with the field, after its other children.
+    text_runs: Vec<FieldTextRun>,
 }
 
 impl AccessibilityNode {
@@ -126,6 +130,7 @@ impl AccessibilityNode {
             explicit_label: None,
             labelled_by_reference: false,
             aria_hidden: false,
+            text_runs: Vec::new(),
         }
     }
 
@@ -616,11 +621,27 @@ impl AccessibilityNode {
             .accessibility_text_value()
             .filter(|_| is_text_field)
             .or_else(|| element.accessibility_select_value().filter(|_| role == Role::ComboBox));
-        match value {
+        match value.clone() {
             Some(value) => self.accesskit_node.set_value(value),
             None if role != Role::Label => self.accesskit_node.clear_value(),
             None => {},
         }
+        // Its text as text runs, and where the caret or selection is (while it has focus).
+        let (text_runs, text_selection) = match value.as_deref().filter(|_| is_text_field) {
+            Some(text) => field_text_runs(
+                self.id,
+                text,
+                role == Role::MultilineTextInput,
+                element.accessibility_text_selection(),
+            ),
+            None => (Vec::new(), None),
+        };
+        match text_selection {
+            Some(selection) => self.accesskit_node.set_text_selection(selection),
+            None => self.accesskit_node.clear_text_selection(),
+        }
+        let text_runs_changed = text_runs != self.text_runs;
+        self.text_runs = text_runs;
         match attr(&local_name!("placeholder")).filter(|_| is_text_field || role == Role::PasswordInput) {
             Some(placeholder) => self.accesskit_node.set_placeholder(placeholder),
             None => self.accesskit_node.clear_placeholder(),
@@ -754,7 +775,7 @@ impl AccessibilityNode {
             }
         }
 
-        if self.accesskit_node == before {
+        if self.accesskit_node == before && !text_runs_changed {
             return LocalAccessibilityDamage::empty();
         }
         self.dirty_state |= DirtyState::Updated;
@@ -783,7 +804,34 @@ impl AccessibilityNode {
     }
 
     pub(super) fn clone_accesskit_node(&self) -> accesskit::Node {
-        self.accesskit_node.clone()
+        let mut node = self.accesskit_node.clone();
+        if !self.text_runs.is_empty() {
+            let mut children = node.children().to_vec();
+            children.extend(self.text_runs.iter().map(|run| run.id));
+            node.set_children(children);
+        }
+        node
+    }
+
+    /// A text field's text runs, to send with it. They take the field's bounds.
+    pub(super) fn text_run_nodes(&self) -> impl Iterator<Item = (NodeId, accesskit::Node)> + '_ {
+        self.text_runs.iter().map(|run| {
+            let mut node = run.node.clone();
+            if let Some(bounds) = self.bounds() {
+                node.set_bounds(bounds);
+            }
+            (run.id, node)
+        })
+    }
+
+    /// A selection assistive technology asks a text field for, in positions in its text runs, as
+    /// UTF-16 offsets into its text (see [`selection_in_utf16`]).
+    pub(super) fn text_selection_in_utf16(
+        &self,
+        selection: accesskit::TextSelection,
+    ) -> Option<accesskit::TextSelection> {
+        let text = self.accesskit_node.value()?;
+        selection_in_utf16(self.id, text, &self.text_runs, selection)
     }
 
     pub(super) fn id(&self) -> NodeId {

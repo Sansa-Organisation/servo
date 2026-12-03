@@ -300,6 +300,14 @@ impl TextControlElement for HTMLTextAreaElement {
             selection
         };
 
+        // Assistive technology follows the caret and the selection (AccessKit text ranges).
+        let document = self.owner_document();
+        if document.accessibility_active() {
+            document
+                .accessibility_data_mut()
+                .add_pending_accessibility_damage_for_node(self.upcast(), AccessibilityDamage::Node);
+        }
+
         if self
             .text_input_widget
             .borrow()

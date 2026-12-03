@@ -8,7 +8,7 @@ use std::iter::repeat;
 use std::sync::atomic;
 use std::sync::atomic::AtomicU64;
 
-use accesskit::{ActionRequest, NodeId, Role};
+use accesskit::{Action, ActionData, ActionRequest, NodeId, Role};
 use layout_api::{
     AccessibilityActionRequest, AccessibilityDamage, LayoutNode, node_id_from_scroll_id,
 };
@@ -715,9 +715,16 @@ impl<'update> AccessibilityUpdate<'update> {
 
             tree.drop_removed_nodes(self, rooted_nodes_for_integrity_check);
 
+            // A text field's text runs go with it.
             let changed_nodes: Vec<_> = changed_nodes
                 .into_iter()
-                .filter_map(|id| Some((id, tree.node_for_id(id)?.borrow().clone_accesskit_node())))
+                .filter_map(|id| tree.node_for_id(id))
+                .flat_map(|node| {
+                    let node = node.borrow();
+                    std::iter::once((node.id(), node.clone_accesskit_node()))
+                        .chain(node.text_run_nodes())
+                        .collect::<Vec<_>>()
+                })
                 .collect();
 
             counters.nodes_in_tree_update = changed_nodes.len().try_into().unwrap_or_default();
@@ -749,10 +756,24 @@ impl<'update> AccessibilityUpdate<'update> {
                 // If the action is on a node which has been dropped, silently drop the action.
                 continue;
             };
+            // Script can't read positions in a text field's text runs (they aren't DOM nodes), so
+            // a selection is passed as UTF-16 offsets into the field's text.
+            let data = match (action.action, action.data) {
+                (Action::SetTextSelection, Some(ActionData::SetTextSelection(selection))) => {
+                    let Some(selection) = tree
+                        .node_for_id(action.target_node)
+                        .and_then(|node| node.borrow().text_selection_in_utf16(selection))
+                    else {
+                        continue;
+                    };
+                    Some(ActionData::SetTextSelection(selection))
+                },
+                (_, data) => data,
+            };
             let dom_action_request = AccessibilityActionRequest {
                 action: action.action,
                 target: opaque,
-                data: action.data,
+                data,
             };
             tree.pending_actions.push(dom_action_request);
         }

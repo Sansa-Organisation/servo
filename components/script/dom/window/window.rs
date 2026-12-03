@@ -4047,6 +4047,34 @@ impl Window {
                     };
                     control.perform_editing_action(cx, edit);
                 },
+                // Moving the caret or selecting in a text field (VoiceOver's text navigation and
+                // selection). Layout gives the positions as UTF-16 offsets into the field's text.
+                Action::SetTextSelection => {
+                    let Some(accesskit::ActionData::SetTextSelection(selection)) = action_request.data else {
+                        continue;
+                    };
+                    let control: Option<&dyn TextControlElement> =
+                        if let Some(input) = target.downcast::<HTMLInputElement>() {
+                            Some(input)
+                        } else {
+                            target.downcast::<HTMLTextAreaElement>().map(|t| t as &dyn TextControlElement)
+                        };
+                    let Some(control) = control else {
+                        continue;
+                    };
+                    use crate::dom::html::form_controls::text_input::SelectionDirection;
+                    let offset = |index: usize| {
+                        servo_base::text::Utf16CodeUnits(u32::try_from(index).unwrap_or(u32::MAX))
+                    };
+                    let (anchor, focus) = (selection.anchor.character_index, selection.focus.character_index);
+                    let direction = if focus < anchor { SelectionDirection::Backward } else { SelectionDirection::Forward };
+                    control.set_range(
+                        Some(offset(anchor.min(focus))),
+                        Some(offset(anchor.max(focus))),
+                        Some(direction),
+                        None,
+                    );
+                },
                 // Assistive technology moving keyboard focus, so it is shown as keyboard focus.
                 Action::Focus => {
                     target.run_the_focusing_steps(cx, None, FocusTrigger::Keyboard);

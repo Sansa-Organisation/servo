@@ -145,6 +145,18 @@ impl<'dom> ServoLayoutElement<'dom> {
             .map(|textarea| textarea.text_value_for_accessibility())
     }
 
+    /// Accessibility: a focused text field's selection (the caret when collapsed), in characters
+    /// (Unicode scalar values) of [`Self::accessibility_text_value`].
+    pub fn accessibility_text_selection(&self) -> Option<(usize, usize)> {
+        let range = match self.element.downcast::<HTMLInputElement>() {
+            Some(input) => input.selection_for_layout(),
+            None => self.element.downcast::<HTMLTextAreaElement>()?.selection_for_layout(),
+        }?;
+        let start = range.start().map_or(0, |start| start.0 as usize);
+        let end = range.end().map_or(usize::MAX, |end| end.0 as usize);
+        Some((start, end.max(start)))
+    }
+
     /// Accessibility: what a `<select>` shows when closed (its value for VoiceOver).
     pub fn accessibility_select_value(&self) -> Option<String> {
         self.element

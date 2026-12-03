@@ -1083,6 +1083,14 @@ impl TextControlElement for HTMLInputElement {
             selection
         };
 
+        // Assistive technology follows the caret and the selection (AccessKit text ranges).
+        let document = self.owner_document();
+        if document.accessibility_active() {
+            document
+                .accessibility_data_mut()
+                .add_pending_accessibility_damage_for_node(self.upcast(), AccessibilityDamage::Node);
+        }
+
         // If an already laid out text run exists, we only need to repaint. If it doesn't
         // exist (or the layout box is for different element type), it indicates that
         // layout is not up-to-date and layout will get the selection value from the DOM
