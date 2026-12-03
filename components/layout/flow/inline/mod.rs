@@ -107,6 +107,7 @@ use style::Zero;
 use style::computed_values::line_break::T as LineBreak;
 use style::computed_values::overflow_x::T as OverflowX;
 use style::computed_values::text_wrap_mode::T as TextWrapMode;
+use style::computed_values::text_wrap_style::T as TextWrapStyle;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
 use style::context::{QuirksMode, SharedStyleContext};
@@ -1072,6 +1073,13 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// Whether block-level boxes inside this inline formatting context should ignore their
     /// margins for the purpose of stretching in the block axis.
     ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+
+    /// `text-wrap: balance`: wrap lines as if the containing block were this narrow (alignment
+    /// still uses the full width).
+    wrap_limit: Option<Au>,
+
+    /// Lines with content finished so far (for `text-wrap: balance`).
+    content_lines: usize,
 }
 
 impl InlineFormattingContextLayout<'_> {
@@ -1245,6 +1253,9 @@ impl InlineFormattingContextLayout<'_> {
         last_line_or_forced_line_break: bool,
         for_block_level: bool,
     ) {
+        if self.current_line.has_content {
+            self.content_lines += 1;
+        }
         let hanging_white_space = self
             .current_line
             .trim_trailing_white_space_and_calculate_hanging(
@@ -1442,6 +1453,12 @@ impl InlineFormattingContextLayout<'_> {
             .get()
             .map_or(Au::zero(), |placement| placement.start_corner.inline);
         Some(line_start + available_space)
+    }
+
+    /// The inline size lines wrap at: the containing block's, or less for `text-wrap: balance`.
+    fn wrap_inline_size(&self) -> Au {
+        let full = self.containing_block().size.inline;
+        self.wrap_limit.map_or(full, |limit| limit.min(full))
     }
 
     fn available_line_space(&self) -> Au {
@@ -1676,7 +1693,6 @@ impl InlineFormattingContextLayout<'_> {
         &mut self,
         potential_line_size: &LogicalVec2<Au>,
     ) -> bool {
-        let containing_block = self.containing_block();
         let available_line_space = if self.sequential_layout_state.is_some() {
             self.current_line
                 .placement_among_floats
@@ -1684,7 +1700,7 @@ impl InlineFormattingContextLayout<'_> {
                 .size
         } else {
             LogicalVec2 {
-                inline: containing_block.size.inline,
+                inline: self.wrap_inline_size(),
                 block: MAX_AU,
             }
         };
@@ -1717,7 +1733,7 @@ impl InlineFormattingContextLayout<'_> {
 
         // If the potential line is larger than the containing block we do not even need to consider
         // floats. We definitely have to do a linebreak.
-        if potential_line_size.inline > containing_block.size.inline {
+        if potential_line_size.inline > self.wrap_inline_size() {
             return true;
         }
 
@@ -2316,6 +2332,91 @@ impl InlineFormattingContext {
         collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
     ) -> IndependentFormattingContextLayoutResult {
+        let wrap_limit = if sequential_layout_state.is_none() {
+            self.balanced_wrap_limit(
+                layout_context,
+                containing_block,
+                collapsible_with_parent_start_margin,
+                ignore_block_margins_for_stretch,
+            )
+        } else {
+            None
+        };
+        self.layout_with_wrap_limit(
+            layout_context,
+            positioning_context,
+            containing_block,
+            sequential_layout_state,
+            collapsible_with_parent_start_margin,
+            ignore_block_margins_for_stretch,
+            wrap_limit,
+        )
+        .0
+    }
+
+    /// <https://drafts.csswg.org/css-text-4/#valdef-text-wrap-style-balance>: the narrowest wrap
+    /// width that keeps the number of lines, so they come out about equally long. Like other
+    /// engines, only for short texts (2 to 10 lines), and not among floats. Trial layouts use a
+    /// scratch positioning context, so only the final layout hoists positioned boxes.
+    fn balanced_wrap_limit(
+        &self,
+        layout_context: &LayoutContext,
+        containing_block: &ContainingBlock,
+        collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
+        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+    ) -> Option<Au> {
+        let style_text = containing_block.style.get_inherited_text();
+        if style_text.text_wrap_style != TextWrapStyle::Balance ||
+            style_text.text_wrap_mode != TextWrapMode::Wrap ||
+            self.is_single_line_text_input
+        {
+            return None;
+        }
+        let full = containing_block.size.inline;
+        let lines_at = |limit: Au| {
+            let mut scratch = PositioningContext::default();
+            self.layout_with_wrap_limit(
+                layout_context,
+                &mut scratch,
+                containing_block,
+                None,
+                collapsible_with_parent_start_margin,
+                ignore_block_margins_for_stretch,
+                Some(limit),
+            )
+            .1
+        };
+        let lines = lines_at(full);
+        if !(2..=10).contains(&lines) {
+            return None;
+        }
+        // Narrowest width that still fits in `lines` lines: it lies between full / lines and
+        // full. Eight halvings get within 0.4% of the full width.
+        let (mut narrow, mut wide) = (full / lines as i32, full);
+        for _ in 0..8 {
+            let middle = (narrow + wide) / 2;
+            if lines_at(middle) <= lines {
+                wide = middle;
+            } else {
+                narrow = middle;
+            }
+        }
+        Some(wide)
+    }
+
+    /// Lay out with lines wrapping at `wrap_limit` (if any) instead of the containing block's
+    /// inline size; also returns the number of lines with content.
+    #[allow(clippy::too_many_arguments)]
+    fn layout_with_wrap_limit(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        containing_block: &ContainingBlock,
+        sequential_layout_state: Option<&mut SequentialLayoutState>,
+        collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
+        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        wrap_limit: Option<Au>,
+    ) -> (IndependentFormattingContextLayoutResult, usize) {
         // Clear any cached inline fragments from previous layouts.
         for inline_box in self.inline_boxes.iter() {
             inline_box.borrow().base.clear_fragments();
@@ -2364,6 +2465,8 @@ impl InlineFormattingContext {
             white_space_collapse: style_text.white_space_collapse,
             text_wrap_mode: style_text.text_wrap_mode,
             ignore_block_margins_for_stretch,
+            wrap_limit,
+            content_lines: 0,
         };
 
         for item in self.inline_items.iter() {
@@ -2410,7 +2513,7 @@ impl InlineFormattingContext {
         let (content_block_size, collapsible_margins_in_children, baselines) =
             layout.placement_state.finish();
 
-        IndependentFormattingContextLayoutResult {
+        let result = IndependentFormattingContextLayoutResult {
             fragments: layout.fragments,
             content_block_size,
             collapsible_margins_in_children,
@@ -2418,7 +2521,8 @@ impl InlineFormattingContext {
             depends_on_block_constraints: layout.depends_on_block_constraints,
             content_inline_size_for_table: None,
             specific_layout_info: None,
-        }
+        };
+        (result, layout.content_lines)
     }
 
     pub(crate) fn subtree_size(&self) -> usize {
