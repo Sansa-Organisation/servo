@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::sync::LazyLock;
 
-use accesskit::{Affine, NodeId, Role};
+use accesskit::{Action, Affine, NodeId, Role, Toggled};
 use app_units::Au;
 use bitflags::bitflags;
 use euclid::Rect;
@@ -100,6 +100,9 @@ pub(super) struct AccessibilityNode {
     scroll_offset: Option<LayoutVector2D>,
     /// Any dirty state for the current update.
     dirty_state: DirtyState,
+    /// A name the page gave explicitly (`aria-label`, an input button's `value`, `alt`). It takes
+    /// precedence over a name computed from contents.
+    explicit_label: Option<String>,
 }
 
 impl AccessibilityNode {
@@ -116,6 +119,7 @@ impl AccessibilityNode {
             opaque_node: None,
             scroll_offset: None,
             dirty_state: DirtyState::empty(),
+            explicit_label: None,
         }
     }
 
@@ -254,7 +258,7 @@ impl AccessibilityNode {
         update.counters.nodes_updated_from_dom += 1;
 
         if dom_damage.intersects(AccessibilityDamage::Node) {
-            local_damage.insert(self.update_properties_from_dom_node(dom_node));
+            local_damage.insert(self.update_properties_from_dom_node(dom_node, tree));
         }
 
         if dom_damage.intersects(AccessibilityDamage::Children | AccessibilityDamage::Layout) {
@@ -348,9 +352,13 @@ impl AccessibilityNode {
     fn update_properties_from_dom_node(
         &mut self,
         dom_node: &ServoLayoutNode,
+        tree: &AccessibilityTree,
     ) -> LocalAccessibilityDamage {
         let mut local_damage = LocalAccessibilityDamage::empty();
         local_damage.insert(self.set_role(role_from_dom_node(dom_node)));
+        if let Some(element) = dom_node.as_element() {
+            local_damage.insert(self.update_widget_properties_from_element(&element, tree));
+        }
         if dom_node.type_id() == Some(LayoutNodeType::Text) {
             let text_content = dom_node.text_content();
             trace!("node text content = {text_content:?}");
@@ -453,9 +461,12 @@ impl AccessibilityNode {
         update.counters.nodes_updated_from_tree += 1;
 
         if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged) ||
-            local_damage.contains(LocalAccessibilityDamage::RoleChanged)
+            local_damage.contains(LocalAccessibilityDamage::RoleChanged) ||
+            local_damage.contains(LocalAccessibilityDamage::TextChanged)
         {
-            if let Some(text) = self.label_from_descendants() {
+            if let Some(name) = self.explicit_label.clone() {
+                new_damage.insert(self.set_label(&name));
+            } else if let Some(text) = self.label_from_descendants() {
                 new_damage.insert(self.set_label(text.as_str()));
             } else {
                 new_damage.insert(self.clear_label());
@@ -466,7 +477,8 @@ impl AccessibilityNode {
     }
 
     fn label_from_descendants(&self) -> Option<String> {
-        if !NAME_FROM_CONTENTS_ROLES.contains(&self.role()) {
+        // A `<label>` element's name is its text: it names the form control it contains.
+        if !NAME_FROM_CONTENTS_ROLES.contains(&self.role()) && self.html_tag() != Some("label") {
             return None;
         }
         let mut children = VecDeque::from_iter(self.children().cloned());
@@ -493,7 +505,133 @@ impl AccessibilityNode {
                 },
             }
         }
-        Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+        // No text is no name (an empty name would hide other sources, such as `labelled_by`).
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Widget properties: an explicit name, the label of a form control, a text field's text and
+    /// placeholder, states (checked, disabled, expanded, selected) and the click action.
+    fn update_widget_properties_from_element(
+        &mut self,
+        element: &ServoLayoutElement,
+        tree: &AccessibilityTree,
+    ) -> LocalAccessibilityDamage {
+        let before = self.accesskit_node.clone();
+        let attr = |name: &LocalName| element.attribute(&ns!(), name).map(|value| (**value).to_owned());
+        let role = self.role();
+        let local_name = element.local_name().to_ascii_lowercase();
+        let input_type = (local_name == local_name!("input"))
+            .then(|| attr(&local_name!("type")).unwrap_or_default().to_ascii_lowercase());
+
+        // Name given by the page.
+        let explicit_label = attr(&local_name!("aria-label"))
+            .filter(|label| !label.trim().is_empty())
+            .or_else(|| match input_type.as_deref() {
+                Some("button") => attr(&local_name!("value")),
+                Some("submit") => Some(attr(&local_name!("value")).unwrap_or_else(|| "Submit".into())),
+                Some("reset") => Some(attr(&local_name!("value")).unwrap_or_else(|| "Reset".into())),
+                _ if local_name == local_name!("img") => attr(&local_name!("alt")),
+                _ => None,
+            });
+        self.explicit_label = explicit_label;
+        match self.explicit_label.clone() {
+            Some(name) => {
+                self.accesskit_node.set_label(name);
+            },
+            None if self.accesskit_node.label().is_some() && !NAME_FROM_CONTENTS_ROLES.contains(&role) &&
+                local_name != local_name!("label") =>
+            {
+                self.accesskit_node.clear_label();
+            },
+            None => {},
+        }
+
+        // A form control inside a `<label>` is named by it.
+        let is_form_control = matches!(
+            role,
+            Role::CheckBox | Role::RadioButton | Role::Switch | Role::TextInput | Role::MultilineTextInput |
+                Role::SearchInput | Role::PasswordInput | Role::EmailInput | Role::UrlInput |
+                Role::PhoneNumberInput | Role::NumberInput | Role::SpinButton | Role::Slider | Role::ComboBox
+        );
+        let label_node = (is_form_control && self.explicit_label.is_none())
+            .then(|| element.accessibility_ancestor_label())
+            .flatten()
+            .and_then(|label| tree.existing_id_for_opaque(label.opaque()));
+        match label_node {
+            Some(id) => self.accesskit_node.set_labelled_by(vec![id]),
+            None => self.accesskit_node.clear_labelled_by(),
+        }
+
+        // A text field's text and placeholder.
+        let is_text_field = matches!(
+            role,
+            Role::TextInput | Role::MultilineTextInput | Role::SearchInput | Role::EmailInput |
+                Role::UrlInput | Role::PhoneNumberInput | Role::NumberInput | Role::SpinButton
+        );
+        match element.accessibility_text_value().filter(|_| is_text_field) {
+            Some(value) => self.accesskit_node.set_value(value),
+            None if role != Role::Label => self.accesskit_node.clear_value(),
+            None => {},
+        }
+        match attr(&local_name!("placeholder")).filter(|_| is_text_field || role == Role::PasswordInput) {
+            Some(placeholder) => self.accesskit_node.set_placeholder(placeholder),
+            None => self.accesskit_node.clear_placeholder(),
+        }
+
+        // States.
+        let aria_bool = |name: &str| attr(&LocalName::from(name)).map(|value| value.trim().eq_ignore_ascii_case("true"));
+        let toggled = match role {
+            Role::CheckBox | Role::RadioButton | Role::Switch => {
+                match attr(&LocalName::from("aria-checked")).as_deref().map(str::trim) {
+                    Some("mixed") => Some(Toggled::Mixed),
+                    Some(value) => Some(if value.eq_ignore_ascii_case("true") { Toggled::True } else { Toggled::False }),
+                    None if element.accessibility_is_indeterminate() => Some(Toggled::Mixed),
+                    None => Some(if element.accessibility_is_checked() { Toggled::True } else { Toggled::False }),
+                }
+            },
+            Role::Button => aria_bool("aria-pressed").map(|pressed| if pressed { Toggled::True } else { Toggled::False }),
+            _ => None,
+        };
+        match toggled {
+            Some(toggled) => self.accesskit_node.set_toggled(toggled),
+            None => self.accesskit_node.clear_toggled(),
+        }
+        let disabled = element.accessibility_is_disabled() || aria_bool("aria-disabled") == Some(true);
+        if disabled {
+            self.accesskit_node.set_disabled();
+        } else {
+            self.accesskit_node.clear_disabled();
+        }
+        match aria_bool("aria-expanded") {
+            Some(expanded) => self.accesskit_node.set_expanded(expanded),
+            None => self.accesskit_node.clear_expanded(),
+        }
+        match aria_bool("aria-selected") {
+            Some(selected) => self.accesskit_node.set_selected(selected),
+            None => self.accesskit_node.clear_selected(),
+        }
+
+        // Pressable widgets can be clicked by assistive technology (`Window` turns the action
+        // into a click on the element).
+        let clickable = !disabled &&
+            matches!(
+                role,
+                Role::Button | Role::Link | Role::CheckBox | Role::RadioButton | Role::Switch | Role::Tab |
+                    Role::MenuItem | Role::MenuItemCheckBox | Role::MenuItemRadio | Role::ListBoxOption |
+                    Role::ComboBox | Role::DisclosureTriangle
+            );
+        if clickable {
+            self.accesskit_node.add_action(Action::Click);
+        } else {
+            self.accesskit_node.remove_action(Action::Click);
+        }
+
+        if self.accesskit_node == before {
+            return LocalAccessibilityDamage::empty();
+        }
+        self.dirty_state |= DirtyState::Updated;
+        LocalAccessibilityDamage::TextChanged
     }
 
     pub(super) fn print(&self, print_tree: &mut PrintTree, tree: &AccessibilityTree) {
@@ -766,6 +904,97 @@ impl Debug for AccessibilityNode {
     }
 }
 
+/// ARIA widget roles (<https://w3c.github.io/aria/#widget_roles>), which the shared
+/// `ARIA_ROLE_TO_ACCESSKIT_ROLE` table doesn't cover yet. The first one the element names wins.
+fn aria_widget_role(dom_element: &ServoLayoutElement<'_>) -> Option<Role> {
+    let role_attribute = dom_element.attribute(&ns!(), &local_name!("role"))?;
+    role_attribute.as_tokens().iter().find_map(|token| {
+        Some(match &*token.to_ascii_lowercase() {
+            "button" => Role::Button,
+            "checkbox" => Role::CheckBox,
+            "radio" => Role::RadioButton,
+            "radiogroup" => Role::RadioGroup,
+            "switch" => Role::Switch,
+            "textbox" => Role::TextInput,
+            "searchbox" => Role::SearchInput,
+            "combobox" => Role::ComboBox,
+            "listbox" => Role::ListBox,
+            "option" => Role::ListBoxOption,
+            "slider" => Role::Slider,
+            "spinbutton" => Role::SpinButton,
+            "progressbar" => Role::ProgressIndicator,
+            "tab" => Role::Tab,
+            "tablist" => Role::TabList,
+            "tabpanel" => Role::TabPanel,
+            "menu" => Role::Menu,
+            "menubar" => Role::MenuBar,
+            "menuitem" => Role::MenuItem,
+            "menuitemcheckbox" => Role::MenuItemCheckBox,
+            "menuitemradio" => Role::MenuItemRadio,
+            "dialog" => Role::Dialog,
+            "alertdialog" => Role::AlertDialog,
+            "tooltip" => Role::Tooltip,
+            "tree" => Role::Tree,
+            "treeitem" => Role::TreeItem,
+            "grid" => Role::Grid,
+            "row" => Role::Row,
+            "gridcell" | "cell" => Role::Cell,
+            "img" | "image" => Role::Image,
+            "list" => Role::List,
+            "listitem" => Role::ListItem,
+            _ => return None,
+        })
+    })
+}
+
+/// Implicit roles of HTML form controls, images and lists
+/// (<https://www.w3.org/TR/html-aam-1.0/#html-element-role-mappings>).
+fn html_control_role(dom_element: &ServoLayoutElement<'_>) -> Option<Role> {
+    let local_name = dom_element.local_name().to_ascii_lowercase();
+    Some(match local_name {
+        local_name!("button") => Role::Button,
+        local_name!("textarea") => Role::MultilineTextInput,
+        local_name!("select") => {
+            let multiple = dom_element.attribute(&ns!(), &local_name!("multiple")).is_some();
+            let size = dom_element
+                .attribute(&ns!(), &local_name!("size"))
+                .and_then(|size| size.trim().parse::<u32>().ok())
+                .unwrap_or(1);
+            if multiple || size > 1 { Role::ListBox } else { Role::ComboBox }
+        },
+        local_name!("option") => Role::ListBoxOption,
+        local_name!("img") => Role::Image,
+        local_name!("ul") | local_name!("ol") | local_name!("menu") => Role::List,
+        local_name!("li") => Role::ListItem,
+        local_name!("progress") => Role::ProgressIndicator,
+        local_name!("dialog") => Role::Dialog,
+        local_name!("input") => {
+            let input_type = dom_element
+                .attribute(&ns!(), &local_name!("type"))
+                .map(|t| t.to_ascii_lowercase())
+                .unwrap_or_default();
+            match &*input_type {
+                "button" | "submit" | "reset" | "image" => Role::Button,
+                "checkbox" => Role::CheckBox,
+                "radio" => Role::RadioButton,
+                "range" => Role::Slider,
+                "number" => Role::SpinButton,
+                "search" => Role::SearchInput,
+                "password" => Role::PasswordInput,
+                "email" => Role::EmailInput,
+                "url" => Role::UrlInput,
+                "tel" => Role::PhoneNumberInput,
+                "color" => Role::ColorWell,
+                "date" => Role::DateInput,
+                "time" => Role::TimeInput,
+                "hidden" => return None,
+                _ => Role::TextInput,
+            }
+        },
+        _ => return None,
+    })
+}
+
 /// <https://w3c.github.io/aria/#host_general_role>
 fn role_from_role_attribute(dom_element: &ServoLayoutElement<'_>) -> Option<Role> {
     let role_attribute = dom_element.attribute(&ns!(), &local_name!("role"))?;
@@ -780,12 +1009,15 @@ fn role_from_role_attribute(dom_element: &ServoLayoutElement<'_>) -> Option<Role
 
 fn role_from_dom_node(dom_node: &ServoLayoutNode<'_>) -> Role {
     if let Some(dom_element) = dom_node.as_element() {
-        role_from_role_attribute(&dom_element).unwrap_or_else(|| {
-            let local_name = dom_element.local_name().to_ascii_lowercase();
-            *HTML_ELEMENT_ROLE_MAPPINGS
-                .get(&local_name)
-                .unwrap_or(&Role::GenericContainer)
-        })
+        aria_widget_role(&dom_element)
+            .or_else(|| role_from_role_attribute(&dom_element))
+            .or_else(|| html_control_role(&dom_element))
+            .unwrap_or_else(|| {
+                let local_name = dom_element.local_name().to_ascii_lowercase();
+                *HTML_ELEMENT_ROLE_MAPPINGS
+                    .get(&local_name)
+                    .unwrap_or(&Role::GenericContainer)
+            })
     } else if dom_node.type_id() == Some(LayoutNodeType::Text) {
         // A text node is static text: AccessKit's `Label`, whose text is its value. (`TextRun` is
         // for the runs inside a text container, with per-character data; platform adapters drop a
@@ -876,5 +1108,23 @@ static HTML_ELEMENT_ROLE_MAPPINGS: LazyLock<FxHashMap<LocalName, Role>> = LazyLo
 });
 
 /// <https://w3c.github.io/aria/#namefromcontent>
-static NAME_FROM_CONTENTS_ROLES: LazyLock<FxHashSet<Role>> =
-    LazyLock::new(|| [(Role::Heading), (Role::Link)].into_iter().collect());
+static NAME_FROM_CONTENTS_ROLES: LazyLock<FxHashSet<Role>> = LazyLock::new(|| {
+    [
+        Role::Heading,
+        Role::Link,
+        Role::Button,
+        Role::CheckBox,
+        Role::RadioButton,
+        Role::Switch,
+        Role::Tab,
+        Role::MenuItem,
+        Role::MenuItemCheckBox,
+        Role::MenuItemRadio,
+        Role::ListBoxOption,
+        Role::TreeItem,
+        Role::Cell,
+        Role::Tooltip,
+    ]
+    .into_iter()
+    .collect()
+});
