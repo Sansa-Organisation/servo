@@ -145,6 +145,14 @@ impl<'dom> ServoLayoutElement<'dom> {
             .map(|textarea| textarea.text_value_for_accessibility())
     }
 
+    /// Accessibility: what a `<select>` shows when closed (its value for VoiceOver).
+    pub fn accessibility_select_value(&self) -> Option<String> {
+        self.element
+            .downcast::<crate::dom::html::form_controls::htmlselectelement::HTMLSelectElement>()
+            .map(|select| select.displayed_text_for_accessibility())
+            .filter(|text| !text.is_empty())
+    }
+
     /// The shadow root that this [`ServoLayoutElement`] is a host of, if it has one.
     ///
     /// Note: This should *not* be exposed to layout as it allows access to an ancestor element.

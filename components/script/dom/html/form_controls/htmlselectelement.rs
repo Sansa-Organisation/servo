@@ -34,7 +34,7 @@ use crate::dom::bindings::codegen::UnionTypes::{
 use crate::dom::bindings::error::ErrorResult;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
@@ -128,6 +128,9 @@ pub(crate) struct HTMLSelectElement {
     labels_node_list: MutNullableDom<NodeList>,
     validity_state: MutNullableDom<ValidityState>,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
+    /// What the closed select shows (the chosen option's label, or "N selected"), for
+    /// accessibility: VoiceOver reads it as the pop-up button's value.
+    displayed_text_for_accessibility: DomRefCell<String>,
 }
 
 /// Holds handles to all elements in the UA shadow tree
@@ -204,6 +207,7 @@ impl HTMLSelectElement {
             labels_node_list: Default::default(),
             validity_state: Default::default(),
             shadow_tree: Default::default(),
+            displayed_text_for_accessibility: Default::default(),
         }
     }
 
@@ -417,6 +421,13 @@ impl HTMLSelectElement {
             .selected_option
             .upcast::<CharacterData>()
             .SetData(cx, displayed_text.trim().into());
+        // The select's own accessibility node carries this text as its value.
+        let accessible_text = displayed_text.trim().to_owned();
+        if *self.displayed_text_for_accessibility.borrow() != accessible_text {
+            *self.displayed_text_for_accessibility.borrow_mut() = accessible_text;
+            self.upcast::<Node>()
+                .add_pending_accessibility_damage(cx.no_gc(), layout_api::AccessibilityDamage::Node);
+        }
     }
 
     pub(crate) fn selected_option<'b>(
@@ -656,6 +667,14 @@ impl HTMLSelectElement {
                 option.clone_an_option_into_selectedcontent(cx, selected_content);
             },
         }
+    }
+}
+
+impl<'dom> LayoutDom<'dom, HTMLSelectElement> {
+    /// For accessibility: what the closed select shows.
+    pub(crate) fn displayed_text_for_accessibility(self) -> String {
+        #[expect(unsafe_code)]
+        unsafe { self.unsafe_get().displayed_text_for_accessibility.borrow_for_layout().clone() }
     }
 }
 

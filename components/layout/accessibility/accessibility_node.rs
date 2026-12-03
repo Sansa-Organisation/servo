@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::sync::LazyLock;
 
-use accesskit::{Action, Affine, NodeId, Role, Toggled};
+use accesskit::{Action, Affine, Live, NodeId, Role, Toggled};
 use app_units::Au;
 use bitflags::bitflags;
 use euclid::Rect;
@@ -611,7 +611,12 @@ impl AccessibilityNode {
             Role::TextInput | Role::MultilineTextInput | Role::SearchInput | Role::EmailInput |
                 Role::UrlInput | Role::PhoneNumberInput | Role::NumberInput | Role::SpinButton
         );
-        match element.accessibility_text_value().filter(|_| is_text_field) {
+        // A closed `<select>` (a pop-up button) has the option it shows as its value.
+        let value = element
+            .accessibility_text_value()
+            .filter(|_| is_text_field)
+            .or_else(|| element.accessibility_select_value().filter(|_| role == Role::ComboBox));
+        match value {
             Some(value) => self.accesskit_node.set_value(value),
             None if role != Role::Label => self.accesskit_node.clear_value(),
             None => {},
@@ -675,9 +680,44 @@ impl AccessibilityNode {
             Some(expanded) => self.accesskit_node.set_expanded(expanded),
             None => self.accesskit_node.clear_expanded(),
         }
-        match aria_bool("aria-selected") {
+        // An `<option>` of a list box is selected when chosen (`aria-selected` for ARIA options).
+        let selected = aria_bool("aria-selected").or_else(|| {
+            (role == Role::ListBoxOption && local_name == local_name!("option"))
+                .then(|| element.accessibility_is_checked())
+        });
+        match selected {
             Some(selected) => self.accesskit_node.set_selected(selected),
             None => self.accesskit_node.clear_selected(),
+        }
+
+        // A read-only text field can be read but not changed.
+        let read_only = (is_text_field || role == Role::PasswordInput) &&
+            (attr(&local_name!("readonly")).is_some() || aria_bool("aria-readonly") == Some(true));
+        if read_only {
+            self.accesskit_node.set_read_only();
+        } else {
+            self.accesskit_node.clear_read_only();
+        }
+
+        // Live regions: their text is announced when it changes (`aria-live`, or the implicit
+        // live regions `role="status"`, `"log"` (polite) and `"alert"` (assertive)). Text inside
+        // inherits it; the macOS adapter announces a changed or added text in a live region.
+        let live = match attr(&LocalName::from("aria-live")).map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("polite") => Some(Live::Polite),
+            Some("assertive") => Some(Live::Assertive),
+            Some("off") => Some(Live::Off),
+            _ => attr(&local_name!("role")).and_then(|roles| {
+                roles.split_ascii_whitespace().find_map(|r| match &*r.to_ascii_lowercase() {
+                    "status" | "log" => Some(Live::Polite),
+                    "alert" => Some(Live::Assertive),
+                    "timer" | "marquee" => Some(Live::Off),
+                    _ => None,
+                })
+            }),
+        };
+        match live {
+            Some(live) => self.accesskit_node.set_live(live),
+            None => self.accesskit_node.clear_live(),
         }
 
         // Pressable widgets can be clicked by assistive technology (`Window` turns the action
@@ -697,8 +737,13 @@ impl AccessibilityNode {
         // Controls can take keyboard focus from assistive technology, and a native slider can be
         // stepped (`Window` handles both).
         let focusable = !disabled && (clickable || is_form_control || attr(&local_name!("tabindex")).is_some());
+        // Assistive technology (Voice Control, Switch Control, VoiceOver's value editing) can set
+        // a text field's text or replace its selection (`Window` edits it as typing does).
+        let editable = !disabled && !read_only && (is_text_field || role == Role::PasswordInput) && input_type_is_editable(input_type.as_deref());
         for (action, supported) in [
             (Action::Focus, focusable),
+            (Action::SetValue, editable),
+            (Action::ReplaceSelectedText, editable),
             (Action::Increment, !disabled && role == Role::Slider && input_type.is_some()),
             (Action::Decrement, !disabled && role == Role::Slider && input_type.is_some()),
         ] {
@@ -988,6 +1033,11 @@ impl Debug for AccessibilityNode {
 
 /// ARIA widget roles (<https://w3c.github.io/aria/#widget_roles>), which the shared
 /// `ARIA_ROLE_TO_ACCESSKIT_ROLE` table doesn't cover yet. The first one the element names wins.
+/// Whether an `<input>` of this type (`None`: not an input) holds editable text.
+fn input_type_is_editable(input_type: Option<&str>) -> bool {
+    !matches!(input_type, Some("range" | "color" | "checkbox" | "radio" | "file" | "button" | "submit" | "reset" | "image" | "hidden"))
+}
+
 fn aria_widget_role(dom_element: &ServoLayoutElement<'_>) -> Option<Role> {
     let role_attribute = dom_element.attribute(&ns!(), &local_name!("role"))?;
     role_attribute.as_tokens().iter().find_map(|token| {
@@ -1036,14 +1086,10 @@ fn html_control_role(dom_element: &ServoLayoutElement<'_>) -> Option<Role> {
     Some(match local_name {
         local_name!("button") => Role::Button,
         local_name!("textarea") => Role::MultilineTextInput,
-        local_name!("select") => {
-            let multiple = dom_element.attribute(&ns!(), &local_name!("multiple")).is_some();
-            let size = dom_element
-                .attribute(&ns!(), &local_name!("size"))
-                .and_then(|size| size.trim().parse::<u32>().ok())
-                .unwrap_or(1);
-            if multiple || size > 1 { Role::ListBox } else { Role::ComboBox }
-        },
+        // Every `<select>` is drawn as a pop-up button showing its choice ("2 selected" for a
+        // multiple one) and opens a menu, so it is one for assistive technology too. (List boxes
+        // drawn as lists would be `ListBox`es of `ListBoxOption`s.)
+        local_name!("select") => Role::ComboBox,
         local_name!("option") => Role::ListBoxOption,
         local_name!("img") => Role::Image,
         local_name!("ul") | local_name!("ol") | local_name!("menu") => Role::List,

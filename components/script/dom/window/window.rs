@@ -4006,9 +4006,46 @@ impl Window {
         for action_request in actions {
             let target_opaque = action_request.target;
             let target = unsafe { from_untrusted_node_address(target_opaque.into()) };
+            use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+            use crate::dom::html::form_controls::htmlselectelement::HTMLSelectElement;
+            use crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement;
+            use crate::dom::html::form_controls::text_control::TextControlElement;
             match action_request.action {
+                // Pressing a `<select>` opens its menu, as clicking it does (a synthetic click
+                // isn't trusted, so it wouldn't).
+                Action::Click if target.is::<HTMLSelectElement>() => {
+                    let select = target.downcast::<HTMLSelectElement>().unwrap();
+                    if !select.upcast::<Element>().disabled_state() {
+                        select.show_menu(cx);
+                    }
+                },
                 Action::Click => {
                     target.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
+                },
+                // Setting a text field's text, or replacing its selection, edits it as typing
+                // does: `beforeinput` and `input` fire, and it can be undone.
+                Action::SetValue | Action::ReplaceSelectedText => {
+                    let Some(accesskit::ActionData::Value(text)) = action_request.data.clone() else {
+                        continue;
+                    };
+                    let control: Option<&dyn TextControlElement> =
+                        if let Some(input) = target.downcast::<HTMLInputElement>() {
+                            Some(input)
+                        } else {
+                            target.downcast::<HTMLTextAreaElement>().map(|t| t as &dyn TextControlElement)
+                        };
+                    let Some(control) = control.filter(|c| !c.read_only_or_disabled()) else {
+                        continue;
+                    };
+                    if action_request.action == Action::SetValue {
+                        control.select_all();
+                    }
+                    let edit = if text.is_empty() {
+                        embedder_traits::EditingAction::Backspace(embedder_traits::EditingMotion::Character)
+                    } else {
+                        embedder_traits::EditingAction::InsertText(text.into())
+                    };
+                    control.perform_editing_action(cx, edit);
                 },
                 // Assistive technology moving keyboard focus, so it is shown as keyboard focus.
                 Action::Focus => {
