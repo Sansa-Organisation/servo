@@ -67,6 +67,14 @@ pub(crate) struct HTMLTextAreaElement {
 }
 
 impl LayoutDom<'_, HTMLTextAreaElement> {
+    /// For accessibility: the current text.
+    pub(crate) fn text_value_for_accessibility(self) -> String {
+        let element = self.unsafe_get();
+        #[expect(unsafe_code)]
+        let text_input = unsafe { element.text_input.borrow_for_layout() };
+        text_input.get_content().to_string()
+    }
+
     pub(crate) fn selection_for_layout(self) -> Option<RangeAny<Utf32CodeUnits>> {
         let element = self.unsafe_get();
         #[expect(unsafe_code)]

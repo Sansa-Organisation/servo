@@ -21,7 +21,10 @@ use style::selector_parser::{PseudoElement, PseudoElementCascadeType};
 use style::stylist::RuleInclusion;
 
 use crate::dom::bindings::root::LayoutDom;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::element::Element;
+use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+use crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::node::{Node, NodeFlags};
 use crate::layout_dom::{
     ServoDangerousStyleElement, ServoDangerousStyleShadowRoot, ServoLayoutDomTypeBundle,
@@ -53,6 +56,45 @@ unsafe impl Sync for ServoLayoutElement<'_> {}
 impl<'dom> ServoLayoutElement<'dom> {
     pub(super) fn is_html_element(&self) -> bool {
         self.element.is_html_element()
+    }
+
+    /// Accessibility: whether the element is checked (checkboxes, radio buttons).
+    pub fn accessibility_is_checked(&self) -> bool {
+        self.element.get_state_for_layout().contains(stylo_dom::ElementState::CHECKED)
+    }
+
+    /// Accessibility: whether a checkbox is indeterminate.
+    pub fn accessibility_is_indeterminate(&self) -> bool {
+        self.element.get_state_for_layout().contains(stylo_dom::ElementState::INDETERMINATE)
+    }
+
+    /// Accessibility: whether the element is disabled.
+    pub fn accessibility_is_disabled(&self) -> bool {
+        self.element.get_state_for_layout().contains(stylo_dom::ElementState::DISABLED)
+    }
+
+    /// Accessibility: the nearest `<label>` ancestor, which labels a form control inside it.
+    pub fn accessibility_ancestor_label(&self) -> Option<ServoLayoutNode<'dom>> {
+        let mut node = self.element.upcast::<Node>().parent_node_ref();
+        while let Some(current) = node {
+            if let Some(element) = current.downcast::<Element>() &&
+                *element.local_name() == local_name!("label")
+            {
+                return Some(current.into());
+            }
+            node = current.parent_node_ref();
+        }
+        None
+    }
+
+    /// Accessibility: a text field's current text (never a password field's).
+    pub fn accessibility_text_value(&self) -> Option<String> {
+        if let Some(input) = self.element.downcast::<HTMLInputElement>() {
+            return input.text_value_for_accessibility();
+        }
+        self.element
+            .downcast::<HTMLTextAreaElement>()
+            .map(|textarea| textarea.text_value_for_accessibility())
     }
 
     /// The shadow root that this [`ServoLayoutElement`] is a host of, if it has one.

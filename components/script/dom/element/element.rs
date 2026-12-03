@@ -4972,6 +4972,20 @@ impl VirtualMethods for Element {
                 self.upcast::<Node>()
                     .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
             },
+            // Attributes accessibility names and states come from.
+            ref name if name.starts_with("aria-") ||
+                matches!(
+                    *name,
+                    local_name!("value") |
+                        local_name!("alt") |
+                        local_name!("placeholder") |
+                        local_name!("type") |
+                        local_name!("href")
+                ) =>
+            {
+                self.upcast::<Node>()
+                    .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
+            },
             _ => {
                 // FIXME(emilio): This is pretty dubious, and should be done in
                 // the relevant super-classes.
@@ -5391,6 +5405,12 @@ impl Element {
         if previous_state == state {
             // Nothing to do
             return;
+        }
+
+        // States assistive technology reports (checked, mixed, disabled).
+        if which.intersects(ElementState::CHECKED | ElementState::INDETERMINATE | ElementState::DISABLED) {
+            self.upcast::<Node>()
+                .add_pending_accessibility_damage(no_gc, AccessibilityDamage::Node);
         }
 
         // Add a pending restyle for this node which captures a snapshot of the state

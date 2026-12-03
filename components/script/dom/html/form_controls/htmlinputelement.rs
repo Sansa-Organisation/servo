@@ -926,6 +926,21 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
         self.unsafe_get().size.get()
     }
 
+    /// For accessibility: the current text of a textual input. Never a password field's.
+    pub(crate) fn text_value_for_accessibility(self) -> Option<String> {
+        let element = self.unsafe_get();
+        let is_password = self
+            .upcast::<Element>()
+            .get_attr_val_for_layout(&ns!(), &local_name!("type"))
+            .is_some_and(|t| t.eq_ignore_ascii_case("password"));
+        if !element.is_textual_or_password.get() || is_password {
+            return None;
+        }
+        #[expect(unsafe_code)]
+        let text_input = unsafe { element.text_input.borrow_for_layout() };
+        Some(text_input.get_content().to_string())
+    }
+
     pub(crate) fn selection_for_layout(self) -> Option<RangeAny<Utf32CodeUnits>> {
         let element = self.unsafe_get();
         if !element.is_textual_or_password.get() {
