@@ -353,6 +353,8 @@ pub(crate) trait ComputedValuesExt {
     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
+    /// Kroma patch: whether this box is in the top layer (`-servo-top-layer: auto`).
+    fn in_top_layer(&self) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_or_extends_3d_rendering_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_containing_block_for_absolute_descendants(
@@ -779,8 +781,20 @@ impl ComputedValuesExt for ComputedValues {
             self.used_transform_style(fragment_flags) == ComputedTransformStyle::Preserve3d
     }
 
+    fn in_top_layer(&self) -> bool {
+        matches!(
+            self.get_box().slow_clone__servo_top_layer(),
+            style::values::computed::TopLayer::Auto
+        )
+    }
+
     /// Returns true if this fragment establishes a new stacking context and false otherwise.
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool {
+        // Kroma patch: each element in the top layer (and its ::backdrop) is a stacking context.
+        if self.in_top_layer() {
+            return true;
+        }
+
         // From <https://www.w3.org/TR/css-will-change/#valdef-will-change-custom-ident>:
         // > If any non-initial value of a property would create a stacking context on the element,
         // > specifying that property in will-change must create a stacking context on the element.

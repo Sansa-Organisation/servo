@@ -250,6 +250,10 @@ pub struct LayoutThread {
     /// the next accessibility update rechecks the whole tree instead of missing them.
     accessibility_layout_missed: Cell<bool>,
 
+    /// Kroma patch: the document's top layer (open popovers, modal dialogs), bottom to top, as
+    /// of the last reflow. The stacking context tree paints them last, in this order.
+    top_layer: RefCell<Vec<OpaqueNode>>,
+
     /// Accessibility action requests which have arrived from assistive technology since the last
     /// reflow, in chronological order.
     /// This will be `None` unless [`Self::accessibility_active`] is true.
@@ -929,6 +933,7 @@ impl LayoutThread {
             accessibility_tree: Default::default(),
             force_accessibility_update_if_active: Cell::new(false),
             accessibility_layout_missed: Cell::new(false),
+            top_layer: Default::default(),
             pending_accessibility_actions: RefCell::new(vec![]),
             web_font_finished_loading_callback: Arc::new(web_font_finished_loading_callback)
                 as StylesheetWebFontLoadFinishedCallback,
@@ -1127,6 +1132,14 @@ impl LayoutThread {
             debug!("layout: No root node: bailing");
             return self.maybe_clear_layout_trees_and_send_empty_display_list(&reflow_request);
         };
+
+        // Kroma patch: a change in the top layer's order repaints in the new order.
+        let top_layer = document.top_layer_nodes();
+        if *self.top_layer.borrow() != top_layer {
+            *self.top_layer.borrow_mut() = top_layer;
+            self.need_new_stacking_context_tree.set(true);
+            self.need_new_display_list.set(true);
+        }
 
         let image_resolver = Arc::new(ImageResolver {
             origin: reflow_request.origin.clone(),
@@ -1618,6 +1631,7 @@ impl LayoutThread {
             self.id.into(),
             !self.have_ever_generated_display_list.get(),
             &self.debug,
+            &self.top_layer.borrow(),
         );
 
         // When a new StackingContextTree is built, it contains a freshly built

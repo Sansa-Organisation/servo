@@ -50,7 +50,9 @@ impl PopoverState {
         }
     }
 
-    /// `auto` and `hint` popovers close each other and are light dismissed.
+    /// `auto` and `hint` popovers share the showing auto popover list (hints always above the
+    /// auto popovers, since showing an auto popover closes them), close each other and are light
+    /// dismissed.
     fn is_auto_like(self) -> bool {
         matches!(self, Self::Auto | Self::Hint)
     }
@@ -253,9 +255,21 @@ impl HTMLElement {
         }
         let mut should_restore_focus = false;
         if original_type.is_auto_like() {
-            // Step 10.2. Hide the auto popovers that aren't this one's ancestors.
-            let ancestor = self.topmost_popover_ancestor(source);
-            document.hide_all_popovers_until(cx, ancestor.as_deref(), false, true);
+            // Step 10.2. Hide the popovers that aren't this one's ancestors. A hint popover
+            // leaves the auto popovers open (a tooltip over a menu) and closes the other hints,
+            // unless it was opened from inside one; an auto popover closes the hints first.
+            if original_type == PopoverState::Hint {
+                match self.topmost_popover_ancestor(source) {
+                    Some(ancestor) if ancestor.popover_state() == PopoverState::Hint => {
+                        document.hide_all_popovers_until(cx, Some(&ancestor), false, true);
+                    },
+                    _ => document.hide_hint_popovers(cx),
+                }
+            } else {
+                document.hide_hint_popovers(cx);
+                let ancestor = self.topmost_popover_ancestor(source);
+                document.hide_all_popovers_until(cx, ancestor.as_deref(), false, true);
+            }
             // Step 10.3. If the popover changed type meanwhile, throw or return.
             if self.popover_state() != original_type {
                 if throw_exceptions {
@@ -297,6 +311,8 @@ impl HTMLElement {
             // Step 16. Set element's popover invoker to source.
             data.invoker = source.map(Dom::from_ref);
         });
+        // Step 14. Add element to the top layer.
+        document.add_to_top_layer(cx.no_gc(), self.upcast());
         // Step 15. Set element's popover visibility state to showing.
         self.upcast::<Element>()
             .set_state(cx.no_gc(), ElementState::POPOVER_OPEN, true);
@@ -394,6 +410,9 @@ impl HTMLElement {
         if let Some(close_watcher) = close_watcher {
             close_watcher.destroy(cx.no_gc());
         }
+        // Step 13. Remove element from the top layer (immediately: Kroma has no overlay
+        // transitions).
+        document.remove_from_top_layer(cx.no_gc(), self.upcast());
         // Step 14. Set element's popover visibility state to hidden.
         self.upcast::<Element>()
             .set_state(cx.no_gc(), ElementState::POPOVER_OPEN, false);
@@ -625,8 +644,9 @@ impl HTMLElement {
         if !self.is_popover_showing() {
             return;
         }
-        self.owner_document()
-            .remove_showing_auto_popover(cx.no_gc(), self);
+        let document = self.owner_document();
+        document.remove_showing_auto_popover(cx.no_gc(), self);
+        document.remove_from_top_layer(cx.no_gc(), self.upcast());
         let close_watcher = self.with_popover_data(|data| {
             data.invoker = None;
             data.previously_focused = None;
@@ -719,6 +739,20 @@ impl Document {
                 return;
             }
             fire_events = false;
+        }
+    }
+
+    /// Hide the showing hint popovers (they are at the top of the showing auto popover list).
+    pub(crate) fn hide_hint_popovers(&self, cx: &mut JSContext) {
+        for _ in 0..self.showing_auto_popovers_len() {
+            let Some(last) = self.last_showing_auto_popover() else { break };
+            if last.popover_state() != PopoverState::Hint {
+                break;
+            }
+            let _ = last.hide_popover(cx, false, true, false, None);
+            if last.is_popover_showing() {
+                break;
+            }
         }
     }
 

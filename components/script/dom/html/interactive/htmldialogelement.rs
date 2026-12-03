@@ -163,7 +163,11 @@ impl HTMLDialogElement {
 
         // TODO: Step 14. Set subject's node document to be blocked by the modal dialog subject.
 
-        // TODO: Step 15. If subject's node document's top layer does not already contain subject, then add an element to the top layer given subject.
+        // Step 15. If subject's node document's top layer does not already contain subject, then add an element to the top layer given subject.
+        let document = self.owner_document();
+        if !document.top_layer_contains(self.upcast()) {
+            document.add_to_top_layer(cx.no_gc(), self.upcast());
+        }
 
         // Step 16. Set subject's previously focused element to the focused element.
         self.upcast::<HTMLElement>().set_previously_focused_element(
@@ -257,7 +261,12 @@ impl HTMLDialogElement {
         subject.remove_attribute(cx, &ns!(), &local_name!("open"));
         subject.set_open_state(cx.no_gc(), false);
 
-        // TODO: Step 6. If is modal of subject is true, then request an element to be removed from the top layer given subject.
+        // Step 6. If is modal of subject is true, then request an element to be removed from the top layer given subject.
+        // (Removed immediately: Kroma has no overlay transitions.)
+        if subject.state().contains(ElementState::MODAL) {
+            self.owner_document()
+                .remove_from_top_layer(cx.no_gc(), self.upcast());
+        }
 
         // Step 7. Let wasModal be the value of subject's is modal flag.
         let was_modal = subject.state().contains(ElementState::MODAL);
@@ -736,8 +745,10 @@ impl VirtualMethods for HTMLDialogElement {
             self.dialog_cleanup_steps(cx.no_gc());
         }
 
-        // TODO Step 2. If removedNode's node document's top layer contains removedNode, then remove
+        // Step 2. If removedNode's node document's top layer contains removedNode, then remove
         // an element from the top layer immediately given removedNode.
+        self.owner_document()
+            .remove_from_top_layer(cx.no_gc(), removed_node);
 
         // Step 3. Set is modal of removedNode to false.
         removed_node.set_modal_state(cx.no_gc(), false)

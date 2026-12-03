@@ -230,11 +230,14 @@ impl PositioningContext {
         debug_assert!(
             style.establishes_containing_block_for_absolute_descendants(fragment.base.flags)
         );
+        // Kroma patch: top-layer boxes (open popovers, modal dialogs) always hoist to the
+        // initial containing block.
         if style.establishes_containing_block_for_all_descendants(fragment.base.flags) {
-            self.absolutes.clear();
+            self.absolutes.retain(|hoisted_box| hoisted_box.in_top_layer());
         } else {
-            self.absolutes
-                .retain(|hoisted_box| hoisted_box.position() == Position::Fixed);
+            self.absolutes.retain(|hoisted_box| {
+                hoisted_box.position() == Position::Fixed || hoisted_box.in_top_layer()
+            });
         }
     }
 
@@ -249,16 +252,18 @@ impl PositioningContext {
             style.establishes_containing_block_for_absolute_descendants(new_fragment.base.flags)
         );
 
-        if style.establishes_containing_block_for_all_descendants(new_fragment.base.flags) {
-            boxes_to_layout_out.append(&mut self.absolutes);
-            return;
-        }
+        // Kroma patch: top-layer boxes (open popovers, modal dialogs) are never laid out by an
+        // intermediate containing block: they hoist to the initial containing block, like the
+        // top layer's children of the viewport.
+        let establishes_for_all =
+            style.establishes_containing_block_for_all_descendants(new_fragment.base.flags);
 
         // TODO: This could potentially use `extract_if` when that is stabilized.
-        let (mut boxes_to_layout, mut boxes_to_continue_hoisting) = self
-            .absolutes
-            .drain(..)
-            .partition(|hoisted_box| hoisted_box.position() != Position::Fixed);
+        let (mut boxes_to_layout, mut boxes_to_continue_hoisting) =
+            self.absolutes.drain(..).partition(|hoisted_box| {
+                !hoisted_box.in_top_layer() &&
+                    (establishes_for_all || hoisted_box.position() != Position::Fixed)
+            });
         boxes_to_layout_out.append(&mut boxes_to_layout);
         boxes_to_continue_hoisting_out.append(&mut boxes_to_continue_hoisting);
     }
@@ -399,6 +404,15 @@ impl Zero for PositioningContextLength {
 }
 
 impl HoistedAbsolutelyPositionedBox {
+    /// Kroma patch: whether this box is in the top layer (`-servo-top-layer: auto`).
+    fn in_top_layer(&self) -> bool {
+        self.absolutely_positioned_box
+            .borrow()
+            .context
+            .style()
+            .in_top_layer()
+    }
+
     fn position(&self) -> Position {
         let position = self
             .absolutely_positioned_box

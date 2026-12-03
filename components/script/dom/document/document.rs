@@ -626,6 +626,9 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#popover-pointerdown-target>: `Some(None)` when
     /// the press was outside every popover, `None` when there was no press.
     popover_pointerdown_target: DomRefCell<Option<Option<Dom<HTMLElement>>>>,
+    /// <https://fullscreen.spec.whatwg.org/#top-layer>: open popovers and modal dialogs, in the
+    /// order they were added (the last one paints on top). Layout reads it.
+    top_layer: DomRefCell<Vec<Dom<Element>>>,
     /// Whether or not animated images need to have their contents updated.
     has_pending_animated_image_update: Cell<bool>,
     /// <https://w3c.github.io/slection-api/#dfn-selection>
@@ -4112,6 +4115,14 @@ impl<'dom> LayoutDom<'dom, Document> {
         (*self.unsafe_get()).flush_shadow_root_stylesheets_if_necessary_for_layout(stylist, guard)
     }
 
+    /// The top layer, bottom to top (see `Document::top_layer`).
+    #[expect(unsafe_code)]
+    pub(crate) fn top_layer_for_layout(self) -> &'dom [LayoutDom<'dom, Element>] {
+        // # Safety: `Dom<Element>` has the same memory layout as `LayoutDom<'_, Element>`, and
+        // layout runs while script doesn't mutate the DOM.
+        unsafe { LayoutDom::to_layout_slice(self.unsafe_get().top_layer.borrow_for_layout()) }
+    }
+
     pub(crate) fn elements_with_id(self, id: &Atom) -> &[LayoutDom<'dom, Element>] {
         self.unsafe_get().id_map.get_all_for_layout(id)
     }
@@ -4348,6 +4359,7 @@ impl Document {
             dirty_canvases: DomRefCell::new(Default::default()),
             showing_auto_popovers: Default::default(),
             popover_pointerdown_target: Default::default(),
+            top_layer: Default::default(),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
             timeline: Dom::from_ref(timeline),
@@ -4868,6 +4880,23 @@ impl Document {
         self.showing_auto_popovers
             .safe_borrow_mut(no_gc)
             .retain(|p| &**p != popover);
+    }
+
+    /// <https://fullscreen.spec.whatwg.org/#top-layer-add>: adding an element already in the
+    /// top layer moves it to the top.
+    pub(crate) fn add_to_top_layer(&self, no_gc: &NoGC, element: &Element) {
+        let mut list = self.top_layer.safe_borrow_mut(no_gc);
+        list.retain(|e| &**e != element);
+        list.push(Dom::from_ref(element));
+    }
+
+    /// <https://fullscreen.spec.whatwg.org/#remove-an-element-from-the-top-layer-immediately>
+    pub(crate) fn remove_from_top_layer(&self, no_gc: &NoGC, element: &Element) {
+        self.top_layer.safe_borrow_mut(no_gc).retain(|e| &**e != element);
+    }
+
+    pub(crate) fn top_layer_contains(&self, element: &Element) -> bool {
+        self.top_layer.borrow().iter().any(|e| &**e == element)
     }
 
     pub(crate) fn set_popover_pointerdown_target(&self, target: Option<Option<&HTMLElement>>) {

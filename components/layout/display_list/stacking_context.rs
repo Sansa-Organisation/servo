@@ -19,6 +19,8 @@ use servo_base::print_tree::PrintTree;
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_geometry::MaxRect;
 use style::Zero;
+use style::dom::OpaqueNode;
+use style::selector_parser::PseudoElement;
 use style::color::AbsoluteColor;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::position::T as ComputedPosition;
@@ -219,6 +221,11 @@ pub(crate) struct StackingContextTree {
     /// for things like `overflow`. More clips may be created later during WebRender
     /// display list construction, but they are never added here.
     pub clip_store: StackingContextTreeClipStore,
+
+    /// Kroma patch: top-layer boxes found during the traversal, built afterwards as children of
+    /// the root stacking context (see [`StackingContextTree::build_top_layer`]).
+    #[conditional_malloc_size_of]
+    deferred_top_layer: Vec<Arc<BoxFragment>>,
 }
 
 impl StackingContextTree {
@@ -230,6 +237,7 @@ impl StackingContextTree {
         pipeline_id: wr::PipelineId,
         first_reflow: bool,
         debug: &DiagnosticsLogging,
+        top_layer: &[OpaqueNode],
     ) -> Self {
         let scrollable_overflow = fragment_tree.scrollable_overflow();
         let scroll_area = scrollable_overflow.union(&fragment_tree.initial_containing_block);
@@ -285,6 +293,7 @@ impl StackingContextTree {
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
             clip_store: Default::default(),
+            deferred_top_layer: Default::default(),
         };
 
         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
@@ -296,6 +305,11 @@ impl StackingContextTree {
                 &StackingContextParentInfo::default(),
             );
         }
+        stacking_context_tree.build_top_layer(
+            &containing_block_info,
+            &mut root_stacking_context,
+            top_layer,
+        );
 
         root_stacking_context.sort();
         stacking_context_tree.root_stacking_context = root_stacking_context;
@@ -307,6 +321,47 @@ impl StackingContextTree {
         }
 
         stacking_context_tree
+    }
+
+    /// Kroma patch: <https://fullscreen.spec.whatwg.org/#top-layer>. Top-layer elements (open
+    /// popovers, modal dialogs) and their `::backdrop`s are rendered as children of the
+    /// viewport: they are built here, with the root's containing blocks (so no ancestor clips
+    /// or transforms them), as children of the root stacking context, and sort after everything
+    /// else in top-layer order.
+    fn build_top_layer(
+        &mut self,
+        containing_block_info: &ContainingBlockInfo,
+        root_stacking_context: &mut StackingContext,
+        top_layer: &[OpaqueNode],
+    ) {
+        // A top-layer element inside another one is found while building the outer one.
+        loop {
+            let deferred = std::mem::take(&mut self.deferred_top_layer);
+            if deferred.is_empty() {
+                return;
+            }
+            for fragment in deferred {
+                let tag = fragment.base.tag;
+                let index = tag
+                    .and_then(|tag| top_layer.iter().position(|node| *node == tag.node))
+                    .unwrap_or(top_layer.len());
+                let is_backdrop = tag.is_some_and(|tag| {
+                    tag.pseudo_element_chain.primary == Some(PseudoElement::Backdrop)
+                });
+                let order = (index, if is_backdrop { 0 } else { 1 });
+                let first_new = root_stacking_context.children.len();
+                fragment.build_stacking_context_tree(
+                    self,
+                    containing_block_info,
+                    root_stacking_context,
+                    &StackingContextParentInfo::default(),
+                );
+                for child in &mut root_stacking_context.children[first_new..] {
+                    child.top_layer_order = Some(order);
+                    child.z_index = 0;
+                }
+            }
+        }
     }
 
     fn push_reference_frame(
@@ -493,6 +548,10 @@ pub struct StackingContext {
     /// Whether or not this [`StackingContext`] participates in a 3D rendering context.
     /// See <https://www.w3.org/TR/css-transforms-2/#3d-rendering-contexts>
     pub(crate) participates_in_a_3d_rendering_context: bool,
+
+    /// Kroma patch: for a top-layer element or its `::backdrop`, its place in the top layer
+    /// (index in the top layer, then 0 for the backdrop and 1 for the element).
+    pub(crate) top_layer_order: Option<(usize, u8)>,
 }
 
 impl StackingContext {
@@ -509,6 +568,7 @@ impl StackingContext {
             container_timing_roots: None,
             reference_frame_info: None,
             participates_in_a_3d_rendering_context: false,
+            top_layer_order: None,
         }
     }
 
@@ -539,6 +599,7 @@ impl StackingContext {
             reference_frame_info,
             participates_in_a_3d_rendering_context: parent_info
                 .participates_in_a_3d_rendering_context,
+            top_layer_order: None,
         }
     }
 
@@ -550,7 +611,9 @@ impl StackingContext {
     }
 
     fn sort(&mut self) {
-        self.children.sort_by_key(|child| child.z_index)
+        // Kroma patch: the top layer paints after everything else, in top-layer order.
+        self.children
+            .sort_by_key(|child| (child.top_layer_order, child.z_index))
     }
 
     fn print(&self, tree: &mut PrintTree) {
@@ -620,6 +683,14 @@ impl Fragment {
                     Some(Fragment::Box(box_fragment)) => box_fragment,
                     _ => unreachable!("Found hoisted box with missing or non-BoxFragment."),
                 };
+
+                // Kroma patch: the top layer is built last, under the root.
+                if box_fragment.style().in_top_layer() {
+                    stacking_context_tree
+                        .deferred_top_layer
+                        .push(box_fragment.clone());
+                    return;
+                }
 
                 box_fragment.build_stacking_context_tree(
                     stacking_context_tree,

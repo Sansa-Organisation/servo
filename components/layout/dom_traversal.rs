@@ -14,6 +14,7 @@ use servo_arc::Arc as ServoArc;
 use style::dom::NodeInfo;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use crate::style_ext::ComputedValuesExt as _;
 use style::values::generics::counters::{Content, ContentItem};
 use style::values::specified::Quotes;
 
@@ -191,11 +192,33 @@ fn traverse_element<'dom>(
             handler.leave_display_contents();
         },
         Display::GeneratingBox(display) => {
+            // Kroma patch: a top-layer element's `::backdrop` comes right before it.
+            if info.style.in_top_layer() {
+                traverse_backdrop(&info, context, handler);
+            }
             let contents = Contents::for_element(element, context);
             let display = display.used_value_for_contents(&contents, &info);
             let box_slot = element.box_slot();
             handler.handle_element(&info, display, contents, box_slot);
         },
+    }
+}
+
+/// Kroma patch: <https://drafts.csswg.org/css-position-4/#backdrop>, the box rendered just below
+/// each element in the top layer (an empty box; the UA stylesheet makes it cover the viewport).
+fn traverse_backdrop<'dom>(
+    element_info: &NodeAndStyleInfo<'dom>,
+    context: &LayoutContext,
+    handler: &mut impl TraversalHandler<'dom>,
+) {
+    let Some(backdrop_info) = element_info.with_pseudo_element(context, PseudoElement::Backdrop)
+    else {
+        return;
+    };
+    if let Display::GeneratingBox(display) = Display::from(backdrop_info.style.get_box().display) {
+        let box_slot = backdrop_info.node.box_slot();
+        let contents = Contents::for_pseudo_element(Vec::new());
+        handler.handle_element(&backdrop_info, display, contents, box_slot);
     }
 }
 

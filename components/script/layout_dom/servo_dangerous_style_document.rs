@@ -90,6 +90,15 @@ impl<'dom> ServoDangerousStyleDocument<'dom> {
         self.document.shared_style_locks()
     }
 
+    /// Kroma patch: the elements in the top layer (open popovers, modal dialogs), bottom to top.
+    pub fn top_layer_nodes(&self) -> Vec<style::dom::OpaqueNode> {
+        self.document
+            .top_layer_for_layout()
+            .iter()
+            .map(|element| element.upcast::<crate::dom::node::Node>().opaque())
+            .collect()
+    }
+
     /// The encoding that was used to decode the document.
     pub fn encoding(&self) -> &'static Encoding {
         self.document.encoding_for_layout()
