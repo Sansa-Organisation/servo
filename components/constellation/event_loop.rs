@@ -31,9 +31,8 @@ use crate::Constellation;
 pub struct EventLoop {
     script_chan: GenericSender<ScriptThreadMessage>,
     id: ScriptEventLoopId,
-    /// When running in another process, this is an `IpcSender` to the BackgroundHangMonitor
-    /// on the other side of the process boundary. When running in the same process, the
-    /// BackgroundHangMonitor is shared among all [`EventLoop`]s so this will be `None`.
+    /// The control channel of this event loop's own BackgroundHangMonitor, on the other side of
+    /// the process boundary or in this process.
     background_hang_monitor_sender: Option<GenericSender<BackgroundHangMonitorControlMsg>>,
     dont_send_or_sync: PhantomData<Rc<()>>,
 }
@@ -136,10 +135,18 @@ impl EventLoop {
     ) -> Self {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
-        let background_hang_monitor_register = constellation
-            .background_monitor_register
-            .clone()
-            .expect("Couldn't start content, no background monitor has been initiated");
+        // A hang monitor of its own, as an event loop in another process has: then this event
+        // loop alone can be told to exit (which interrupts a script stuck in a loop) when it is
+        // dropped or its WebView closes. The shared monitor could only stop every event loop.
+        // Without monitoring it has no timer: one blocked thread per event loop.
+        let (control_sender, control_receiver) =
+            servo_base::generic_channel::channel().expect("Failed to create hang monitor channel");
+        let (background_hang_monitor_register, background_hang_monitor_join_handle) =
+            servo_background_hang_monitor::HangMonitorRegister::init(
+                constellation.background_hang_monitor_sender.clone(),
+                control_receiver,
+                opts::get().background_hang_monitor,
+            );
         let join_handle = STF::create(
             initial_script_state,
             constellation.layout_factory.clone(),
@@ -147,11 +154,12 @@ impl EventLoop {
             background_hang_monitor_register,
         );
         constellation.add_event_loop_join_handle(join_handle);
+        constellation.add_event_loop_join_handle(background_hang_monitor_join_handle);
 
         Self {
             script_chan,
             id,
-            background_hang_monitor_sender: None,
+            background_hang_monitor_sender: Some(control_sender),
             dont_send_or_sync: PhantomData,
         }
     }
@@ -203,8 +211,7 @@ impl EventLoop {
         self.script_chan.send(msg)
     }
 
-    /// If this is [`EventLoop`] is in another process, send a message to its `BackgroundHangMonitor`,
-    /// otherwise do nothing.
+    /// Send a message to this [`EventLoop`]'s own `BackgroundHangMonitor`.
     pub(crate) fn send_message_to_background_hang_monitor(
         &self,
         message: &BackgroundHangMonitorControlMsg,

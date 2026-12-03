@@ -3420,8 +3420,30 @@ where
         // Step 2.2 If document is not null, then destroy a document and its
         // descendants given document.
 
+        // A page whose script never yields can't acknowledge that its pipeline exited, so its
+        // event loop would never be dropped and the script would run forever. Event loops that
+        // only serve this WebView are told to exit now: their hang monitor interrupts whatever
+        // script is running (the same signal the event loop sends when it is dropped).
+        let mut event_loops: Vec<Rc<EventLoop>> = Vec::new();
+        for pipeline in self.pipelines.values() {
+            if pipeline.webview_id == webview_id &&
+                !event_loops.iter().any(|event_loop| event_loop.id() == pipeline.event_loop.id())
+            {
+                event_loops.push(pipeline.event_loop.clone());
+            }
+        }
+
         // Step 3. Remove browsingContext.
         self.close_browsing_context(webview_id, browsing_context_id, ExitPipelineMode::Normal);
+
+        for event_loop in event_loops {
+            let shared = self.pipelines.values().any(|pipeline| {
+                pipeline.webview_id != webview_id && pipeline.event_loop.id() == event_loop.id()
+            });
+            if !shared {
+                event_loop.send_message_to_background_hang_monitor(&BackgroundHangMonitorControlMsg::Exit);
+            }
+        }
 
         // Step 4. Remove traversable from the user interface (e.g., close or
         // hide its tab in a tabbed browser).
