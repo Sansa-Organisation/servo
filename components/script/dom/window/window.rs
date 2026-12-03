@@ -4006,8 +4006,21 @@ impl Window {
         for action_request in actions {
             let target_opaque = action_request.target;
             let target = unsafe { from_untrusted_node_address(target_opaque.into()) };
-            if action_request.action == Action::Click {
-                target.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
+            match action_request.action {
+                Action::Click => {
+                    target.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
+                },
+                // Assistive technology moving keyboard focus, so it is shown as keyboard focus.
+                Action::Focus => {
+                    target.run_the_focusing_steps(cx, None, FocusTrigger::Keyboard);
+                },
+                // Sliders step like the arrow keys step them.
+                Action::Increment | Action::Decrement => {
+                    if let Some(input) = target.downcast::<crate::dom::html::form_controls::htmlinputelement::HTMLInputElement>() {
+                        input.step_for_accessibility(cx, action_request.action == Action::Increment);
+                    }
+                },
+                _ => {},
             }
         }
     }

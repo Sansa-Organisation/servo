@@ -4977,6 +4977,10 @@ impl VirtualMethods for Element {
                 matches!(
                     *name,
                     local_name!("value") |
+                        local_name!("min") |
+                        local_name!("max") |
+                        local_name!("step") |
+                        local_name!("tabindex") |
                         local_name!("alt") |
                         local_name!("placeholder") |
                         local_name!("type") |
@@ -5407,8 +5411,11 @@ impl Element {
             return;
         }
 
-        // States assistive technology reports (checked, mixed, disabled).
-        if which.intersects(ElementState::CHECKED | ElementState::INDETERMINATE | ElementState::DISABLED) {
+        // States assistive technology reports (checked, mixed, disabled), and focus, so the tree
+        // update that tells assistive technology where focus went is sent.
+        if which.intersects(
+            ElementState::CHECKED | ElementState::INDETERMINATE | ElementState::DISABLED | ElementState::FOCUS,
+        ) {
             self.upcast::<Node>()
                 .add_pending_accessibility_damage(no_gc, AccessibilityDamage::Node);
         }

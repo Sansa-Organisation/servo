@@ -10,6 +10,7 @@ use embedder_traits::{EmbedderControlRequest, InputMethodRequest, RgbColor, Sele
 use encoding_rs::Encoding;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
+use layout_api::AccessibilityDamage;
 use js::jsapi::{ClippedTime, JSObject, RegExpFlag_UnicodeSets, RegExpFlags};
 use js::jsval::UndefinedValue;
 use js::rust::wrappers2::{
@@ -941,6 +942,29 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
         Some(text_input.get_content().to_string())
     }
 
+    /// For accessibility: a range input's value, minimum, maximum and step (`None` for
+    /// `step="any"`), read the way the range state defines them.
+    pub(crate) fn range_value_for_accessibility(self) -> Option<(f64, f64, f64, Option<f64>)> {
+        let element = self.upcast::<Element>();
+        let attribute = |name: &LocalName| element.get_attr_val_for_layout(&ns!(), name);
+        if !attribute(&local_name!("type")).is_some_and(|t| t.eq_ignore_ascii_case("range")) {
+            return None;
+        }
+        let number = |name: &LocalName| attribute(name).and_then(|v| parse_floating_point_number(v));
+        let min = number(&local_name!("min")).unwrap_or(0.0);
+        let max = number(&local_name!("max")).unwrap_or(100.0).max(min);
+        let step = match attribute(&local_name!("step")) {
+            Some(step) if step.eq_ignore_ascii_case("any") => None,
+            _ => Some(number(&local_name!("step")).filter(|s| *s > 0.0).unwrap_or(1.0)),
+        };
+        #[expect(unsafe_code)]
+        let text_input = unsafe { self.unsafe_get().text_input.borrow_for_layout() };
+        let value = parse_floating_point_number(&text_input.get_content().to_string())
+            .unwrap_or(if max < min { min } else { min + (max - min) / 2.0 })
+            .clamp(min, max);
+        Some((value, min, max, step))
+    }
+
     pub(crate) fn selection_for_layout(self) -> Option<RangeAny<Utf32CodeUnits>> {
         let element = self.unsafe_get();
         if !element.is_textual_or_password.get() {
@@ -1090,6 +1114,8 @@ impl TextControlElement for HTMLInputElement {
         self.update_placeholder_shown_state(cx.no_gc());
         self.upcast::<Node>()
             .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+        self.upcast::<Node>()
+            .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
     }
 
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction) {
@@ -2104,8 +2130,23 @@ impl HTMLInputElement {
         }
     }
 
+    /// Assistive technology stepping a slider (VoiceOver's increment and decrement): step the
+    /// value once and fire `input` and `change`, as moving the slider with the keyboard does.
+    pub(crate) fn step_for_accessibility(&self, cx: &mut JSContext, up: bool) {
+        if !matches!(*self.input_type(), InputType::Range(_)) || self.read_only_or_disabled() {
+            return;
+        }
+        let old_value = self.ValueAsNumber();
+        let _ = if up { self.StepUp(cx, 1) } else { self.StepDown(cx, 1) };
+        if self.ValueAsNumber() != old_value {
+            self.fire_value_change_events(cx, ValueChangeEvents::Input | ValueChangeEvents::Change);
+        }
+    }
+
     fn value_changed(&self, cx: &mut JSContext) {
         self.maybe_update_shared_selection();
+        self.upcast::<Node>()
+            .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
         self.update_related_validity_states(cx);
         if self.upcast::<Node>().is_connected() {
             self.input_type().as_specific().update_shadow_tree(cx, self);

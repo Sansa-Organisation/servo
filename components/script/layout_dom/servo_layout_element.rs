@@ -21,7 +21,6 @@ use style::selector_parser::{PseudoElement, PseudoElementCascadeType};
 use style::stylist::RuleInclusion;
 
 use crate::dom::bindings::root::LayoutDom;
-use crate::dom::bindings::inheritance::Castable;
 use crate::dom::element::Element;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement;
@@ -94,6 +93,46 @@ impl<'dom> ServoLayoutElement<'dom> {
             .filter_map(|id| document.elements_with_id(&stylo_atoms::Atom::from(id)).first().copied())
             .map(|element| element.upcast::<Node>().into())
             .collect()
+    }
+
+    /// Accessibility: the `<label for>` elements whose `for` names this element's id, in tree
+    /// order. Walks the document, so layout only asks when it updates this element's node.
+    pub fn accessibility_labels_for(&self) -> Vec<ServoLayoutNode<'dom>> {
+        let Some(id) = self
+            .element
+            .get_attr_val_for_layout(&ns!(), &local_name!("id"))
+            .filter(|id| !id.is_empty())
+        else {
+            return Vec::new();
+        };
+        let mut labels = Vec::new();
+        let document = self.element.upcast::<Node>().owner_doc_for_layout();
+        let mut next = Some(document.upcast::<Node>());
+        while let Some(current) = next {
+            if let Some(element) = current.downcast::<Element>() &&
+                *element.local_name() == local_name!("label") &&
+                element.get_attr_val_for_layout(&ns!(), &local_name!("for")) == Some(id)
+            {
+                labels.push(current.into());
+            }
+            next = current.first_child_ref().or_else(|| {
+                let mut node = current;
+                loop {
+                    if let Some(sibling) = node.next_sibling_ref() {
+                        return Some(sibling);
+                    }
+                    node = node.parent_node_ref()?;
+                }
+            });
+        }
+        labels
+    }
+
+    /// Accessibility: a range input's value, minimum, maximum and step (`None` for `step="any"`).
+    pub fn accessibility_range_value(&self) -> Option<(f64, f64, f64, Option<f64>)> {
+        self.element
+            .downcast::<HTMLInputElement>()
+            .and_then(|input| input.range_value_for_accessibility())
     }
 
     /// Accessibility: a text field's current text (never a password field's).

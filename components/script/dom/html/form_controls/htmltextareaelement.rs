@@ -9,6 +9,7 @@ use dom_struct::dom_struct;
 use embedder_traits::{EmbedderControlRequest, InputMethodRequest, InputMethodType};
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
+use layout_api::AccessibilityDamage;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
@@ -324,6 +325,8 @@ impl TextControlElement for HTMLTextAreaElement {
     }
 
     fn handle_text_content_changed(&self, cx: &mut JSContext) {
+        self.upcast::<Node>()
+            .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
         self.validity_state(cx)
             .perform_validation_and_update(cx, ValidationFlags::all());
 

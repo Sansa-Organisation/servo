@@ -581,7 +581,7 @@ impl AccessibilityNode {
         }
         self.aria_hidden = aria_hidden;
 
-        // A form control inside a `<label>` is named by it.
+        // A form control is named by its `<label for>` elements and the `<label>` around it.
         let is_form_control = matches!(
             role,
             Role::CheckBox | Role::RadioButton | Role::Switch | Role::TextInput | Role::MultilineTextInput |
@@ -589,13 +589,19 @@ impl AccessibilityNode {
                 Role::PhoneNumberInput | Role::NumberInput | Role::SpinButton | Role::Slider | Role::ComboBox
         );
         if !self.labelled_by_reference {
-            let label_node = (is_form_control && self.explicit_label.is_none())
-                .then(|| element.accessibility_ancestor_label())
-                .flatten()
-                .map(|label| tree.get_or_create_id_for_opaque(label.opaque()));
-            match label_node {
-                Some(id) => self.accesskit_node.set_labelled_by(vec![id]),
-                None => self.accesskit_node.clear_labelled_by(),
+            let mut labels = Vec::new();
+            if is_form_control && self.explicit_label.is_none() {
+                for label in element.accessibility_labels_for().into_iter().chain(element.accessibility_ancestor_label()) {
+                    let id = tree.get_or_create_id_for_opaque(label.opaque());
+                    if !labels.contains(&id) {
+                        labels.push(id);
+                    }
+                }
+            }
+            if labels.is_empty() {
+                self.accesskit_node.clear_labelled_by();
+            } else {
+                self.accesskit_node.set_labelled_by(labels);
             }
         }
 
@@ -613,6 +619,32 @@ impl AccessibilityNode {
         match attr(&local_name!("placeholder")).filter(|_| is_text_field || role == Role::PasswordInput) {
             Some(placeholder) => self.accesskit_node.set_placeholder(placeholder),
             None => self.accesskit_node.clear_placeholder(),
+        }
+
+        // A slider's value and range.
+        // ARIA sliders (and progress bars, meters) give theirs with `aria-valuenow` and friends.
+        let aria_number = |name: &str| attr(&LocalName::from(name)).and_then(|v| v.trim().parse::<f64>().ok());
+        let range_value = element.accessibility_range_value().or_else(|| {
+            let value = aria_number("aria-valuenow")?;
+            let min = aria_number("aria-valuemin").unwrap_or(0.0);
+            Some((value, min, aria_number("aria-valuemax").unwrap_or(100.0).max(min), None))
+        });
+        match range_value.filter(|_| matches!(role, Role::Slider | Role::SpinButton | Role::ProgressIndicator | Role::Meter | Role::ScrollBar)) {
+            Some((value, min, max, step)) => {
+                self.accesskit_node.set_numeric_value(value);
+                self.accesskit_node.set_min_numeric_value(min);
+                self.accesskit_node.set_max_numeric_value(max);
+                match step {
+                    Some(step) => self.accesskit_node.set_numeric_value_step(step),
+                    None => self.accesskit_node.clear_numeric_value_step(),
+                }
+            },
+            None => {
+                self.accesskit_node.clear_numeric_value();
+                self.accesskit_node.clear_min_numeric_value();
+                self.accesskit_node.clear_max_numeric_value();
+                self.accesskit_node.clear_numeric_value_step();
+            },
         }
 
         // States.
@@ -661,6 +693,20 @@ impl AccessibilityNode {
             self.accesskit_node.add_action(Action::Click);
         } else {
             self.accesskit_node.remove_action(Action::Click);
+        }
+        // Controls can take keyboard focus from assistive technology, and a native slider can be
+        // stepped (`Window` handles both).
+        let focusable = !disabled && (clickable || is_form_control || attr(&local_name!("tabindex")).is_some());
+        for (action, supported) in [
+            (Action::Focus, focusable),
+            (Action::Increment, !disabled && role == Role::Slider && input_type.is_some()),
+            (Action::Decrement, !disabled && role == Role::Slider && input_type.is_some()),
+        ] {
+            if supported {
+                self.accesskit_node.add_action(action);
+            } else {
+                self.accesskit_node.remove_action(action);
+            }
         }
 
         if self.accesskit_node == before {
