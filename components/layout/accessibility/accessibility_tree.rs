@@ -568,7 +568,7 @@ impl AccessibilityTree {
         }
     }
 
-    fn get_or_create_id_for_opaque(&mut self, opaque: OpaqueNode) -> NodeId {
+    pub(super) fn get_or_create_id_for_opaque(&mut self, opaque: OpaqueNode) -> NodeId {
         let id = self.opaque_node_to_id.entry(opaque).or_insert_with(|| {
             static LAST_ID: AtomicU64 = AtomicU64::new(0);
             let id = LAST_ID.fetch_add(1, atomic::Ordering::SeqCst).into();

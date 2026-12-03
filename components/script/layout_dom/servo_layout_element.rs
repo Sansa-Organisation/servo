@@ -87,6 +87,15 @@ impl<'dom> ServoLayoutElement<'dom> {
         None
     }
 
+    /// Accessibility: the elements an ID-reference list names (`aria-labelledby`), in order.
+    pub fn accessibility_elements_by_id_refs(&self, ids: &str) -> Vec<ServoLayoutNode<'dom>> {
+        let document = self.element.upcast::<Node>().owner_doc_for_layout();
+        ids.split_ascii_whitespace()
+            .filter_map(|id| document.elements_with_id(&stylo_atoms::Atom::from(id)).first().copied())
+            .map(|element| element.upcast::<Node>().into())
+            .collect()
+    }
+
     /// Accessibility: a text field's current text (never a password field's).
     pub fn accessibility_text_value(&self) -> Option<String> {
         if let Some(input) = self.element.downcast::<HTMLInputElement>() {

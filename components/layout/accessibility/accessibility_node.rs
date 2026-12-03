@@ -103,6 +103,10 @@ pub(super) struct AccessibilityNode {
     /// A name the page gave explicitly (`aria-label`, an input button's `value`, `alt`). It takes
     /// precedence over a name computed from contents.
     explicit_label: Option<String>,
+    /// Named by other elements (`aria-labelledby`), so not by its own contents.
+    labelled_by_reference: bool,
+    /// `aria-hidden="true"`: hidden from assistive technology like `display: none` content.
+    aria_hidden: bool,
 }
 
 impl AccessibilityNode {
@@ -120,6 +124,8 @@ impl AccessibilityNode {
             scroll_offset: None,
             dirty_state: DirtyState::empty(),
             explicit_label: None,
+            labelled_by_reference: false,
+            aria_hidden: false,
         }
     }
 
@@ -352,7 +358,7 @@ impl AccessibilityNode {
     fn update_properties_from_dom_node(
         &mut self,
         dom_node: &ServoLayoutNode,
-        tree: &AccessibilityTree,
+        tree: &mut AccessibilityTree,
     ) -> LocalAccessibilityDamage {
         let mut local_damage = LocalAccessibilityDamage::empty();
         local_damage.insert(self.set_role(role_from_dom_node(dom_node)));
@@ -397,7 +403,7 @@ impl AccessibilityNode {
         {
             let data = dom_element.element_data();
             let style = data.styles.primary();
-            if style.get_display().is_none() {
+            if style.get_display().is_none() || self.aria_hidden {
                 self.clear_bounds();
                 local_damage.insert(self.set_hidden());
             } else {
@@ -464,7 +470,9 @@ impl AccessibilityNode {
             local_damage.contains(LocalAccessibilityDamage::RoleChanged) ||
             local_damage.contains(LocalAccessibilityDamage::TextChanged)
         {
-            if let Some(name) = self.explicit_label.clone() {
+            if self.labelled_by_reference {
+                new_damage.insert(self.clear_label());
+            } else if let Some(name) = self.explicit_label.clone() {
                 new_damage.insert(self.set_label(&name));
             } else if let Some(text) = self.label_from_descendants() {
                 new_damage.insert(self.set_label(text.as_str()));
@@ -515,7 +523,7 @@ impl AccessibilityNode {
     fn update_widget_properties_from_element(
         &mut self,
         element: &ServoLayoutElement,
-        tree: &AccessibilityTree,
+        tree: &mut AccessibilityTree,
     ) -> LocalAccessibilityDamage {
         let before = self.accesskit_node.clone();
         let attr = |name: &LocalName| element.attribute(&ns!(), name).map(|value| (**value).to_owned());
@@ -547,6 +555,32 @@ impl AccessibilityNode {
             None => {},
         }
 
+        // `aria-labelledby` names the element by others (it beats `aria-label` and contents).
+        // The referenced elements may not have nodes yet (a dialog's title is its descendant),
+        // so their ids are created here; the nodes get them when they're built.
+        let referenced: Vec<NodeId> = attr(&LocalName::from("aria-labelledby"))
+            .map(|ids| element.accessibility_elements_by_id_refs(&ids))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|node| tree.get_or_create_id_for_opaque(node.opaque()))
+            .filter(|id| *id != self.id)
+            .collect();
+        self.labelled_by_reference = !referenced.is_empty();
+        if self.labelled_by_reference {
+            self.explicit_label = None;
+            self.accesskit_node.clear_label();
+            self.accesskit_node.set_labelled_by(referenced);
+        }
+
+        // `aria-hidden="true"` hides the subtree (Radix and others hide the page behind a modal).
+        let aria_hidden = attr(&LocalName::from("aria-hidden")).is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        if aria_hidden {
+            self.accesskit_node.set_hidden();
+        } else if self.aria_hidden {
+            self.accesskit_node.clear_hidden();
+        }
+        self.aria_hidden = aria_hidden;
+
         // A form control inside a `<label>` is named by it.
         let is_form_control = matches!(
             role,
@@ -554,13 +588,15 @@ impl AccessibilityNode {
                 Role::SearchInput | Role::PasswordInput | Role::EmailInput | Role::UrlInput |
                 Role::PhoneNumberInput | Role::NumberInput | Role::SpinButton | Role::Slider | Role::ComboBox
         );
-        let label_node = (is_form_control && self.explicit_label.is_none())
-            .then(|| element.accessibility_ancestor_label())
-            .flatten()
-            .and_then(|label| tree.existing_id_for_opaque(label.opaque()));
-        match label_node {
-            Some(id) => self.accesskit_node.set_labelled_by(vec![id]),
-            None => self.accesskit_node.clear_labelled_by(),
+        if !self.labelled_by_reference {
+            let label_node = (is_form_control && self.explicit_label.is_none())
+                .then(|| element.accessibility_ancestor_label())
+                .flatten()
+                .map(|label| tree.get_or_create_id_for_opaque(label.opaque()));
+            match label_node {
+                Some(id) => self.accesskit_node.set_labelled_by(vec![id]),
+                None => self.accesskit_node.clear_labelled_by(),
+            }
         }
 
         // A text field's text and placeholder.
