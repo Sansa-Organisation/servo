@@ -1037,6 +1037,16 @@ impl DocumentEventHandler {
             }
         }
 
+        // <https://html.spec.whatwg.org/multipage/#light-dismiss-open-popovers>: pressing and
+        // releasing outside an auto popover hides it.
+        if !is_compatibility_event_for_touch {
+            document.popover_light_dismiss(
+                cx,
+                &hit_test_result.node,
+                mouse_button_event.action == MouseButtonAction::Down,
+            );
+        }
+
         // https://w3c.github.io/uievents/#hit-test
         // Prevent mouse event if element is disabled.
         if element.is_actually_disabled() {
@@ -2263,6 +2273,14 @@ impl DocumentEventHandler {
         }
 
         if self.maybe_handle_accesskey(cx, event) {
+            return input_event_result | InputEventResult::Consumed;
+        }
+
+        // <https://html.spec.whatwg.org/multipage/#close-requests>: Escape is the close request;
+        // it closes the topmost popover or modal dialog.
+        if event.key == Key::Named(NamedKey::Escape) &&
+            self.window.close_watcher_manager().process_close_watchers(cx)
+        {
             return input_event_result | InputEventResult::Consumed;
         }
 

@@ -16,6 +16,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::htmldialogelement::HTMLDialogElement;
+use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::window::Window;
 
 /// <https://html.spec.whatwg.org/multipage/#close-watcher>
@@ -248,6 +249,9 @@ impl InternalCloseWatcher {
                 );
                 event.fire(cx, dialog.upcast::<EventTarget>())
             },
+            // https://html.spec.whatwg.org/multipage/#the-popover-attribute:close-watcher-cancel-action
+            // > cancelAction being to return true.
+            InternalCloseWatcherOwner::Popover(_) => true,
         }
     }
 
@@ -272,6 +276,8 @@ impl InternalCloseWatcher {
                 // > return value, and dialog's request close source element.
                 dialog.close_watcher_close(cx)
             },
+            // > closeAction being to hide a popover given element, true, true, false, and null.
+            InternalCloseWatcherOwner::Popover(popover) => popover.popover_close_watcher_close(cx),
         }
     }
 
@@ -285,6 +291,8 @@ impl InternalCloseWatcher {
             // https://html.spec.whatwg.org/multipage/#the-closewatcher-interface:close-watcher-get-enabled-state
             // > getEnabledState being to return true.
             InternalCloseWatcherOwner::CloseWatcher(_) => true,
+            // > getEnabledState being to return true.
+            InternalCloseWatcherOwner::Popover(_) => true,
         }
     }
 }
@@ -296,4 +304,6 @@ pub(crate) enum InternalCloseWatcherOwner {
     CloseWatcher(Dom<CloseWatcher>),
     /// <https://html.spec.whatwg.org/multipage/#set-the-dialog-close-watcher>
     Dialog(Dom<HTMLDialogElement>),
+    /// <https://html.spec.whatwg.org/multipage/#popover-close-watcher>
+    Popover(Dom<HTMLElement>),
 }

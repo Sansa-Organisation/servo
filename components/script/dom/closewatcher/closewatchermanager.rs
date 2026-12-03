@@ -58,4 +58,34 @@ impl CloseWatcherManager {
     pub(crate) fn set_next_user_interaction_allows_a_new_group(&self, value: bool) {
         self.next_user_interaction_allows_a_new_group.set(value);
     }
+
+    /// <https://html.spec.whatwg.org/multipage/#process-close-watchers>: run when the user
+    /// presses Escape (the close request). Returns whether a close watcher handled it.
+    pub(crate) fn process_close_watchers(&self, cx: &mut js::context::JSContext) -> bool {
+        // Step 1. Let processedACloseWatcher be false.
+        let mut processed = false;
+        // Step 2. If window's close watcher manager's groups is not empty:
+        let group = self.groups.borrow().last().cloned();
+        if let Some(group) = group {
+            // Step 2.1–2.2. For each closeWatcher of the last group, in reverse order:
+            for close_watcher in group.iter().rev() {
+                // Step 2.2.1. If closeWatcher is not active, continue.
+                if !close_watcher.is_active() {
+                    continue;
+                }
+                // Step 2.2.2. Set processedACloseWatcher to true.
+                processed = true;
+                // Step 2.2.3–4. Request to close; stop if it was canceled.
+                if !close_watcher.request_to_close(cx, true) {
+                    break;
+                }
+            }
+        }
+        // Step 3. If the allowed number of groups is greater than 1, decrement it by 1.
+        if self.allowed_number_of_groups.get() > 1 {
+            self.allowed_number_of_groups.update(|n| n - 1);
+        }
+        // Step 4. Return processedACloseWatcher.
+        processed
+    }
 }

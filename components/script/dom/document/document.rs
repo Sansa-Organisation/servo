@@ -621,6 +621,11 @@ pub(crate) struct Document {
     /// A set of dirty HTML canvas elements that need their WebRender images updated the
     /// next time the rendering is updated.
     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
+    /// <https://html.spec.whatwg.org/multipage/#showing-auto-popover-list>
+    showing_auto_popovers: DomRefCell<Vec<Dom<HTMLElement>>>,
+    /// <https://html.spec.whatwg.org/multipage/#popover-pointerdown-target>: `Some(None)` when
+    /// the press was outside every popover, `None` when there was no press.
+    popover_pointerdown_target: DomRefCell<Option<Option<Dom<HTMLElement>>>>,
     /// Whether or not animated images need to have their contents updated.
     has_pending_animated_image_update: Cell<bool>,
     /// <https://w3c.github.io/slection-api/#dfn-selection>
@@ -4341,6 +4346,8 @@ impl Document {
             shadow_roots_styles_changed: Cell::new(false),
             media_controls: DomRefCell::new(HashMap::new()),
             dirty_canvases: DomRefCell::new(Default::default()),
+            showing_auto_popovers: Default::default(),
+            popover_pointerdown_target: Default::default(),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
             timeline: Dom::from_ref(timeline),
@@ -4812,6 +4819,66 @@ impl Document {
                     .set(Some(&new_doc));
                 new_doc
             })
+    }
+
+    pub(crate) fn showing_auto_popovers(&self) -> Vec<DomRoot<HTMLElement>> {
+        self.showing_auto_popovers
+            .borrow()
+            .iter()
+            .map(|p| DomRoot::from_ref(&**p))
+            .collect()
+    }
+
+    pub(crate) fn showing_auto_popovers_len(&self) -> usize {
+        self.showing_auto_popovers.borrow().len()
+    }
+
+    pub(crate) fn last_showing_auto_popover(&self) -> Option<DomRoot<HTMLElement>> {
+        self.showing_auto_popovers
+            .borrow()
+            .last()
+            .map(|p| DomRoot::from_ref(&**p))
+    }
+
+    pub(crate) fn showing_auto_popover_position(&self, popover: &HTMLElement) -> Option<usize> {
+        self.showing_auto_popovers
+            .borrow()
+            .iter()
+            .position(|p| &**p == popover)
+    }
+
+    pub(crate) fn showing_auto_popovers_contains(&self, popover: &HTMLElement) -> bool {
+        self.showing_auto_popover_position(popover).is_some()
+    }
+
+    pub(crate) fn is_last_showing_auto_popover(&self, popover: &HTMLElement) -> bool {
+        self.showing_auto_popovers
+            .borrow()
+            .last()
+            .is_some_and(|p| &**p == popover)
+    }
+
+    pub(crate) fn add_showing_auto_popover(&self, no_gc: &NoGC, popover: &HTMLElement) {
+        let mut list = self.showing_auto_popovers.safe_borrow_mut(no_gc);
+        list.retain(|p| &**p != popover);
+        list.push(Dom::from_ref(popover));
+    }
+
+    pub(crate) fn remove_showing_auto_popover(&self, no_gc: &NoGC, popover: &HTMLElement) {
+        self.showing_auto_popovers
+            .safe_borrow_mut(no_gc)
+            .retain(|p| &**p != popover);
+    }
+
+    pub(crate) fn set_popover_pointerdown_target(&self, target: Option<Option<&HTMLElement>>) {
+        *self.popover_pointerdown_target.borrow_mut() = target.map(|t| t.map(Dom::from_ref));
+    }
+
+    pub(crate) fn take_popover_pointerdown_target(&self) -> Option<Option<DomRoot<HTMLElement>>> {
+        self.popover_pointerdown_target
+            .borrow_mut()
+            .take()
+            .map(|t| t.map(|t| DomRoot::from_ref(&*t)))
     }
 
     pub(crate) fn get_element_by_id(&self, no_gc: &NoGC, id: &Atom) -> Option<DomRoot<Element>> {

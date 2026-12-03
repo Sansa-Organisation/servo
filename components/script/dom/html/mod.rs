@@ -25,5 +25,6 @@ pub(crate) mod textual;
 pub(crate) use self::textual::*;
 pub(crate) mod htmlcollection;
 pub(crate) mod htmlelement;
+pub(crate) mod popover;
 pub(crate) mod htmlslotelement;
 pub(crate) mod htmlunknownelement;

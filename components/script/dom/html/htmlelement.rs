@@ -23,7 +23,9 @@ use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterData
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::{
     EventHandlerNonNull, OnErrorEventHandlerNonNull,
 };
-use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::{HTMLElementMethods, ShowPopoverOptions};
+use crate::dom::bindings::codegen::UnionTypes::TogglePopoverOptionsOrBoolean;
+use script_bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
@@ -81,6 +83,8 @@ pub(crate) struct HTMLElement {
     element: Element,
     style_decl: MutNullableDom<CSSStyleDeclaration>,
     dataset: MutNullableDom<DOMStringMap>,
+    /// Popover state (`popover` attribute, `popovertarget` buttons), allocated on first use.
+    popover_data: DomRefCell<Option<Box<crate::dom::html::popover::PopoverData>>>,
 }
 
 impl HTMLElement {
@@ -108,7 +112,12 @@ impl HTMLElement {
             ),
             style_decl: Default::default(),
             dataset: Default::default(),
+            popover_data: Default::default(),
         }
+    }
+
+    pub(crate) fn popover_data(&self) -> &DomRefCell<Option<Box<crate::dom::html::popover::PopoverData>>> {
+        &self.popover_data
     }
 
     pub(crate) fn new(
@@ -809,6 +818,47 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         self.upcast::<Node>().is_editable_or_editing_host()
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-showpopover>
+    fn ShowPopover(&self, cx: &mut JSContext, options: &ShowPopoverOptions) -> ErrorResult {
+        self.show_popover(cx, true, options.source.as_deref())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-hidepopover>
+    fn HidePopover(&self, cx: &mut JSContext) -> ErrorResult {
+        self.hide_popover(cx, true, true, true, None)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-togglepopover>
+    fn TogglePopover(
+        &self,
+        cx: &mut JSContext,
+        options: TogglePopoverOptionsOrBoolean,
+    ) -> Fallible<bool> {
+        let (force, source) = match &options {
+            TogglePopoverOptionsOrBoolean::Boolean(force) => (Some(*force), None),
+            TogglePopoverOptionsOrBoolean::TogglePopoverOptions(options) => {
+                (options.force, options.parent.source.as_deref())
+            },
+        };
+        self.toggle_popover(cx, force, source)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-popover>
+    fn GetPopover(&self) -> Option<DOMString> {
+        self.popover_idl_value()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-popover>
+    fn SetPopover(&self, cx: &mut JSContext, value: Option<DOMString>) {
+        let element = self.upcast::<Element>();
+        match value {
+            Some(value) => element.set_string_attribute(cx, &crate::dom::html::popover::POPOVER, value),
+            None => {
+                element.remove_attribute(cx, &ns!(), &crate::dom::html::popover::POPOVER);
+            },
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage#dom-attachinternals>
     fn AttachInternals(&self, cx: &mut JSContext) -> Fallible<DomRoot<ElementInternals>> {
         // Step 1: If this's is value is not null, then throw a "NotSupportedError" DOMException
@@ -1356,6 +1406,19 @@ impl VirtualMethods for HTMLElement {
             (&local_name!("accesskey"), ..) => {
                 self.update_assigned_access_key();
             },
+            (&local_name!("popover"), mutation) => {
+                let old = match mutation {
+                    AttributeMutation::Set(old) => old.map(|old| (**old).to_owned()),
+                    AttributeMutation::Removed => Some((**attr.value()).to_owned()),
+                };
+                self.popover_attribute_mutated(cx, old.as_deref());
+            },
+            // Setting `popovertarget` forgets an element set through `popoverTargetElement`.
+            (&local_name!("popovertarget"), _) => {
+                if let Some(data) = self.popover_data().borrow_mut().as_mut() {
+                    data.explicit_target = None;
+                }
+            },
             // <https://html.spec.whatwg.org/multipage/#the-inert-attribute>
             (&local_name!("inert"), mutation) => {
                 element.set_state(
@@ -1464,6 +1527,9 @@ impl VirtualMethods for HTMLElement {
                 .event_handler()
                 .unassign_access_key(self);
         }
+
+        // <https://html.spec.whatwg.org/multipage/#the-popover-attribute:html-element-removing-steps>
+        self.popover_removed(cx);
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {

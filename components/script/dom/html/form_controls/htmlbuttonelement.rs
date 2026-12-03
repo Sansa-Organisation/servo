@@ -113,11 +113,34 @@ impl HTMLButtonElementMethods<crate::DomTypeHolder> for HTMLButtonElement {
             CommandState::Close => DOMString::from_static("close"),
             CommandState::ShowModal => DOMString::from_static("show-modal"),
             CommandState::RequestClose => DOMString::from_static("request-close"),
+            CommandState::TogglePopover => DOMString::from_static("toggle-popover"),
+            CommandState::ShowPopover => DOMString::from_static("show-popover"),
+            CommandState::HidePopover => DOMString::from_static("hide-popover"),
         }
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-button-command
     make_setter!(SetCommand, "command");
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-popovertargetelement>
+    fn GetPopoverTargetElement(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
+        self.upcast::<HTMLElement>()
+            .popover_target_element_idl(cx.no_gc())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-popovertargetelement>
+    fn SetPopoverTargetElement(&self, cx: &mut JSContext, target: Option<&Element>) {
+        self.upcast::<HTMLElement>()
+            .set_popover_target_element_idl(cx, target);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-popovertargetaction>
+    fn PopoverTargetAction(&self) -> DOMString {
+        DOMString::from_static(self.upcast::<HTMLElement>().popover_target_action())
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-popovertargetaction
+    make_setter!(SetPopoverTargetAction, "popovertargetaction");
 
     // https://html.spec.whatwg.org/multipage/#dom-fe-disabled
     make_bool_getter!(Disabled, "disabled");
@@ -316,6 +339,15 @@ impl HTMLButtonElement {
         if command.eq_ignore_ascii_case("show-modal") {
             return CommandState::ShowModal;
         }
+        if command.eq_ignore_ascii_case("toggle-popover") {
+            return CommandState::TogglePopover;
+        }
+        if command.eq_ignore_ascii_case("show-popover") {
+            return CommandState::ShowPopover;
+        }
+        if command.eq_ignore_ascii_case("hide-popover") {
+            return CommandState::HidePopover;
+        }
 
         CommandState::Unknown
     }
@@ -334,11 +366,14 @@ impl HTMLButtonElement {
         if !target.is_html_element() {
             return false;
         }
-        // TODO Step 4. If command is in any of the following states:
+        // Step 4. If command is in any of the following states:
         // - Toggle Popover
         // - Show Popover
         // - Hide Popover
         // then return true.
+        if command.is_popover_command() {
+            return true;
+        }
         // Step 5. If this standard does not define is valid command steps for target's local name, then return false.
         // Step 6. Otherwise, return the result of running target's corresponding is valid command steps given command.
         vtable_for(target.upcast::<Node>()).is_valid_command_steps(command)
@@ -530,13 +565,40 @@ impl Activatable for HTMLButtonElement {
             if command == CommandState::Custom {
                 return;
             }
-            // TODO Steps 5.7, 5.8, 5.9
+            // Step 5.7 Let isPopover be true if target's popover attribute is not in the No
+            // Popover state; otherwise false.
+            // Steps 5.8–5.10 Toggle, hide or show the popover.
+            if command.is_popover_command() {
+                if let Some(popover) = target.downcast::<HTMLElement>() &&
+                    popover.popover_state() != crate::dom::html::popover::PopoverState::None
+                {
+                    let source = Some(self.upcast::<HTMLElement>());
+                    let showing = popover.is_popover_showing();
+                    match command {
+                        CommandState::TogglePopover if showing => {
+                            let _ = popover.hide_popover(cx, true, true, false, source);
+                        },
+                        CommandState::TogglePopover | CommandState::ShowPopover if !showing => {
+                            let _ = popover.show_popover(cx, false, source);
+                        },
+                        CommandState::HidePopover if showing => {
+                            let _ = popover.hide_popover(cx, true, true, false, source);
+                        },
+                        _ => {},
+                    }
+                }
+                return;
+            }
             // Step 5.10 Otherwise, if this standard defines command steps for target's local name,
             // then run the corresponding command steps given target, element, and command.
             let _ = vtable_for(target_node).command_steps(cx, DomRoot::from_ref(self), command);
         }
-        // TODO Step 6 Otherwise, run the popover target attribute activation behavior given element
+        // Step 6 Otherwise, run the popover target attribute activation behavior given element
         // and event's target.
+        else {
+            self.upcast::<HTMLElement>()
+                .popover_target_attribute_activation_behavior(cx, target);
+        }
     }
 }
 
@@ -547,4 +609,16 @@ pub(crate) enum CommandState {
     ShowModal,
     RequestClose,
     Close,
+    TogglePopover,
+    ShowPopover,
+    HidePopover,
+}
+
+impl CommandState {
+    pub(crate) fn is_popover_command(self) -> bool {
+        matches!(
+            self,
+            CommandState::TogglePopover | CommandState::ShowPopover | CommandState::HidePopover
+        )
+    }
 }
