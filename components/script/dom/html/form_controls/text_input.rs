@@ -158,7 +158,30 @@ pub struct TextInput<T: ClipboardProvider> {
     pub(crate) previous_selection_range: Range<RopeIndex>,
     #[no_trace]
     pub(crate) selection_for_layout: Option<RangeAny<Utf32CodeUnits>>,
+
+    /// Undo and redo history of user edits (setting the value from script clears it).
+    #[no_trace]
+    #[ignore_malloc_size_of = "Bounded edit history"]
+    undo_stack: Vec<TextSnapshot>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Bounded edit history"]
+    redo_stack: Vec<TextSnapshot>,
+    /// The last edit (inserting or deleting) and where it left the edit point: an edit that
+    /// continues it (typing on, deleting on) joins the same undo step.
+    #[no_trace]
+    last_edit: Option<(bool, RopeIndex)>,
 }
+
+/// Text and selection before an edit, for undo and redo.
+#[derive(Clone)]
+struct TextSnapshot {
+    content: String,
+    edit_point: RopeIndex,
+    selection_origin: Option<RopeIndex>,
+}
+
+/// How many undo steps a text control keeps.
+const UNDO_LIMIT: usize = 100;
 
 /// <https://www.w3.org/TR/input-events-2/#interface-InputEvent-Attributes>
 #[derive(Clone, Copy, PartialEq)]
@@ -170,6 +193,8 @@ pub enum InputEventType {
     DeleteByCut,
     DeleteContentBackward,
     DeleteContentForward,
+    HistoryUndo,
+    HistoryRedo,
 }
 
 impl InputEventType {
@@ -182,6 +207,8 @@ impl InputEventType {
             Self::DeleteByCut => "deleteByCut",
             Self::DeleteContentBackward => "deleteContentBackward",
             Self::DeleteContentForward => "deleteContentForward",
+            Self::HistoryUndo => "historyUndo",
+            Self::HistoryRedo => "historyRedo",
         }
     }
 
@@ -219,7 +246,58 @@ impl<T: ClipboardProvider> TextInput<T> {
             was_last_change_by_set_content: true,
             previous_selection_range: Default::default(),
             selection_for_layout: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_edit: None,
         }
+    }
+
+    fn snapshot(&self) -> TextSnapshot {
+        TextSnapshot {
+            content: self.rope.contents(),
+            edit_point: self.edit_point,
+            selection_origin: self.selection_origin,
+        }
+    }
+
+    fn restore(&mut self, snapshot: TextSnapshot) {
+        self.rope = Rope::new(snapshot.content);
+        self.edit_point = self.rope.normalize_index(snapshot.edit_point);
+        self.selection_origin = snapshot
+            .selection_origin
+            .map(|origin| self.rope.normalize_index(origin));
+        self.update_selection_direction();
+        self.was_last_change_by_set_content = false;
+        self.last_edit = None;
+    }
+
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub(crate) fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Undo the last edit (a run of typing or deleting counts as one). Returns false if there
+    /// was nothing to undo.
+    pub(crate) fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.snapshot());
+        self.restore(snapshot);
+        true
+    }
+
+    /// Redo the last undone edit. Returns false if there was nothing to redo.
+    pub(crate) fn redo(&mut self) -> bool {
+        let Some(snapshot) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.snapshot());
+        self.restore(snapshot);
+        true
     }
 
     pub fn edit_point(&self) -> RopeIndex {
@@ -418,11 +496,30 @@ impl<T: ClipboardProvider> TextInput<T> {
 
         let start = self.selection_start();
         let end = self.selection_end();
+
+        // Undo history: a new step, unless this edit continues the last one: typing a character
+        // on at its end, or deleting a character on from where the last deletion stopped. A
+        // paste, a cut or replacing a selection is always a step of its own.
+        let inserting = !string_to_insert.is_empty();
+        let single = string_to_insert.chars().count() <= 1 &&
+            self.selection_utf16_len() <= Utf16CodeUnits(2);
+        let continues = single &&
+            matches!(self.last_edit, Some((was_inserting, at))
+                if was_inserting == inserting && (start == at || end == at));
+        if !continues {
+            if self.undo_stack.len() == UNDO_LIMIT {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(self.snapshot());
+        }
+        self.redo_stack.clear();
+
         let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert);
 
         self.was_last_change_by_set_content = false;
         self.clear_selection();
         self.edit_point = end_index_of_insertion;
+        self.last_edit = single.then_some((inserting, end_index_of_insertion));
     }
 
     pub fn modify_edit_point(&mut self, amount: isize, movement: RopeMovement) {
@@ -713,6 +810,10 @@ impl<T: ClipboardProvider> TextInput<T> {
     pub fn set_content(&mut self, content: DOMString) {
         self.rope = Rope::new(content.str().replace("\r\n", "\n").replace("\r", "\n"));
         self.was_last_change_by_set_content = true;
+        // A value set by script replaces the text: the edit history no longer applies.
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_edit = None;
 
         self.edit_point = self.rope.normalize_index(self.edit_point());
         self.selection_origin = self

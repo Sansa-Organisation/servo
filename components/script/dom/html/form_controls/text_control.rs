@@ -76,6 +76,39 @@ pub(crate) trait TextControlElement {
         true // TODO: Return true if the action can have any effect.
     }
 
+    /// Undo (⌘Z) or redo (⇧⌘Z) in this control, firing `beforeinput` and `input` with
+    /// `historyUndo`/`historyRedo` like other edits. Returns true if anything changed.
+    fn undo_or_redo(&self, cx: &mut JSContext, redo: bool) -> bool {
+        if self.read_only_or_disabled() {
+            return false;
+        }
+        let possible = if redo {
+            self.text_input().can_redo()
+        } else {
+            self.text_input().can_undo()
+        };
+        if !possible {
+            return false;
+        }
+        let event_type = if redo {
+            InputEventType::HistoryRedo
+        } else {
+            InputEventType::HistoryUndo
+        };
+        if self.fire_beforeinput_event(cx, None, event_type) {
+            return false;
+        }
+        let changed = if redo {
+            self.text_input_mut().redo()
+        } else {
+            self.text_input_mut().undo()
+        };
+        if changed {
+            self.handle_key_reaction(cx, KeyReaction::DispatchInput(None, event_type));
+        }
+        changed
+    }
+
     /// Returns true if and only if the editing action should be canceled.
     fn maybe_fire_beforeinput_event_for_editing_action(
         &self,

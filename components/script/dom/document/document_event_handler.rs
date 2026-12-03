@@ -59,6 +59,7 @@ use crate::dom::bindings::trace::NoTrace;
 use crate::dom::document::FireMouseEventType;
 use crate::dom::document::editing::{
     editing_action_from_composition_event, editing_action_from_keyboard_event,
+    undo_redo_from_keyboard_event,
 };
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::interactive_element_command::InteractiveElementCommand;
@@ -2247,6 +2248,13 @@ impl DocumentEventHandler {
             .unwrap_or_else(|| document.upcast());
 
         let event = &event.event;
+        if let Some(redo) = undo_redo_from_keyboard_event(event) &&
+            document
+                .editing_context(cx.no_gc(), node)
+                .undo_or_redo(cx, redo)
+        {
+            return input_event_result | InputEventResult::Consumed;
+        }
         if let Some(editing_action) = editing_action_from_keyboard_event(event) {
             let editing_host = document.editing_context(cx.no_gc(), node);
             if editing_host.perform_editing_action(cx, editing_action) {

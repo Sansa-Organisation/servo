@@ -749,6 +749,15 @@ impl EditingContext {
         }
     }
 
+    /// Undo or redo the last edit in a text control (⌘Z, ⇧⌘Z). Returns true if anything changed.
+    /// The document's own `contenteditable` editing has no history yet.
+    pub(crate) fn undo_or_redo(&self, cx: &mut JSContext, redo: bool) -> bool {
+        match self {
+            EditingContext::TextControl(element) => element.text_control_element().undo_or_redo(cx, redo),
+            EditingContext::Document(_) => false,
+        }
+    }
+
     pub(crate) fn perform_editing_action(&self, cx: &mut JSContext, action: EditingAction) -> bool {
         if let Some(node) = self.event_target().downcast::<Node>() {
             // A previous event listener, such as keydown or beforeinput, might have
@@ -799,6 +808,23 @@ impl EditingContext {
             },
         }
     }
+}
+
+/// ⌘Z (undo) or ⇧⌘Z (redo) on macOS, Ctrl elsewhere: `Some(redo)`.
+pub(crate) fn undo_redo_from_keyboard_event(event: &KeyboardTypesEvent) -> Option<bool> {
+    if event.state != KeyState::Down {
+        return None;
+    }
+    let Key::Character(key) = &event.key else {
+        return None;
+    };
+    if !key.eq_ignore_ascii_case("z") ||
+        !event.modifiers.contains(CMD_OR_CONTROL) ||
+        event.modifiers.intersects(Modifiers::ALT)
+    {
+        return None;
+    }
+    Some(event.modifiers.contains(Modifiers::SHIFT))
 }
 
 pub(crate) fn editing_action_from_keyboard_event(
