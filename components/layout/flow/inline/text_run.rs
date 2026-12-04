@@ -314,8 +314,10 @@ pub(crate) struct CaretPlaceholder {
 /// A single item in a [`TextRun`].
 #[derive(Debug, MallocSizeOf)]
 pub(crate) enum TextRunItem {
-    /// A hard line break i.e. a "\n" as other types line breaks are normalized to "\n".
-    LineBreak(Option<CaretPlaceholder>),
+    /// A hard line break i.e. a "\n" as other types line breaks are normalized to "\n": the
+    /// newline's character index relative to the start of the DOM node, and the caret placeholder
+    /// for the line after it.
+    LineBreak(Utf32CodeUnits, Option<CaretPlaceholder>),
     /// A preserved tab character that should advance the line to a tab stop.
     Tab {
         bidi_level: Level,
@@ -578,7 +580,8 @@ impl TextRun {
             if character == '\n' {
                 finish_current_segment(&mut current, &mut results);
                 let needs_caret_placeholder = self.run_data.needs_caret_placeholder;
-                results.push(TextRunItem::LineBreak(needs_caret_placeholder.then(|| {
+                let newline_index = Utf32CodeUnits(relative_character_index as u32);
+                results.push(TextRunItem::LineBreak(newline_index, needs_caret_placeholder.then(|| {
                     CaretPlaceholder {
                         run_data: self.run_data.clone(),
                         base_fragment_info: self.base_fragment_info,
@@ -713,8 +716,21 @@ impl TextRun {
                 // If this whitespace forces a line break, queue up a hard line break the next time we
                 // see any content. We don't line break immediately, because we'd like to finish processing
                 // any ongoing inline boxes before ending the line.
-                TextRunItem::LineBreak(caret_placeholder) => {
-                    ifc.defer_forced_line_break_at_character_offset(caret_placeholder);
+                TextRunItem::LineBreak(newline_index, caret_placeholder) => {
+                    // Editable text without placeholders of its own (`contenteditable`, where a
+                    // `<br>` is a newline in its `::before`): a caret just before this break, on a
+                    // line that is otherwise empty, is painted at a placeholder there.
+                    let caret_before_break = (self.run_data.paints_caret &&
+                        !self.run_data.needs_caret_placeholder)
+                        .then(|| CaretPlaceholder {
+                            run_data: self.run_data.clone(),
+                            base_fragment_info: self.base_fragment_info,
+                            character_index: *newline_index,
+                        });
+                    ifc.defer_forced_line_break_at_character_offset(
+                        caret_placeholder,
+                        caret_before_break,
+                    );
                 },
                 TextRunItem::Tab {
                     bidi_level,

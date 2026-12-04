@@ -1406,6 +1406,9 @@ fn rendered_text_collection_steps(
 /// a caret at `start` is painted: in the fragment that contains `start`, or that ends there when no
 /// fragment contains it (the end of the text). Horizontal, left-to-right text only, as selections
 /// and carets are painted.
+///
+/// For an element, the caret placeholder its generated text left on an otherwise empty line: for a
+/// `<br>`, where a caret just before it is painted.
 #[expect(unsafe_code)]
 pub(crate) fn process_text_rects_request(
     layout_thread: &LayoutThread,
@@ -1414,43 +1417,65 @@ pub(crate) fn process_text_rects_request(
     start: Utf32CodeUnits,
     end: Utf32CodeUnits,
 ) -> CSSPixelRectVec {
-    let Some(run_data) = node.inner_layout_data().and_then(|data| data.text_run_data()) else {
-        return Default::default();
-    };
-    // Text fragments are children of their parent element's fragments (the inline boxes it was
-    // split into, or the block containing its lines).
-    let Some(parent) = (unsafe { node.dangerous_flat_tree_parent() }) else {
-        return Default::default();
-    };
-    let fragments = parent.fragments_for_pseudo(None);
-    let Some(transform) =
-        root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, &fragments)
-    else {
-        return Default::default();
+    let run_data = node.inner_layout_data().and_then(|data| data.text_run_data());
+    let element = run_data.is_none().then(|| node.opaque());
+    let belongs = |text: &TextFragment| match (&run_data, element) {
+        (Some(run_data), _) => Arc::ptr_eq(&text.run_data, run_data),
+        (None, Some(element)) => {
+            text.is_empty_for_text_cursor &&
+                text.base.tag.as_ref().is_some_and(|tag| tag.node == element)
+        },
+        (None, None) => false,
     };
 
+    // Text fragments are children of their parent element's fragments (the inline boxes it was
+    // split into, or the block containing its lines). A placeholder is pushed when its line ends,
+    // which may be outside the inline boxes it was in: look further up for it.
     let mut texts: Vec<(Arc<TextFragment>, PhysicalRect<Au>)> = Vec::new();
-    for fragment in &fragments {
-        let Some(box_fragment) = fragment.retrieve_box_fragment() else {
-            continue;
+    let mut transform = None;
+    let mut ancestor = unsafe { node.dangerous_flat_tree_parent() };
+    for _ in 0..if element.is_some() { 8 } else { 1 } {
+        let Some(parent) = ancestor else {
+            break;
         };
-        let content = box_fragment.cumulative_content_box_rect(layout_thread.into());
-        let parent_origin = content.origin - box_fragment.content_rect().origin.to_vector();
-        Fragment::Box(Arc::clone(&box_fragment)).find(
-            &PhysicalRect::new(parent_origin, Size2D::zero()),
-            0,
-            &mut |fragment, _, containing| {
-                if let Fragment::Text(text) = fragment &&
-                    Arc::ptr_eq(&text.run_data, &run_data) &&
-                    !texts.iter().any(|(seen, _)| Arc::ptr_eq(seen, text))
-                {
-                    let rect = text.base.rect().translate(containing.origin.to_vector());
-                    texts.push((Arc::clone(text), rect));
-                }
-                None::<()>
-            },
-        );
+        let fragments = parent.fragments_for_pseudo(None);
+        for fragment in &fragments {
+            let Some(box_fragment) = fragment.retrieve_box_fragment() else {
+                continue;
+            };
+            let content = box_fragment.cumulative_content_box_rect(layout_thread.into());
+            let parent_origin = content.origin - box_fragment.content_rect().origin.to_vector();
+            Fragment::Box(Arc::clone(&box_fragment)).find(
+                &PhysicalRect::new(parent_origin, Size2D::zero()),
+                0,
+                &mut |fragment, _, containing| {
+                    if let Fragment::Text(text) = fragment &&
+                        belongs(text) &&
+                        !texts.iter().any(|(seen, _)| Arc::ptr_eq(seen, text))
+                    {
+                        let rect = text.base.rect().translate(containing.origin.to_vector());
+                        texts.push((Arc::clone(text), rect));
+                    }
+                    None::<()>
+                },
+            );
+        }
+        if !texts.is_empty() {
+            transform = root_transform_for_fragments(
+                &stacking_context_tree.paint_info.scroll_tree,
+                &fragments,
+            );
+            break;
+        }
+        ancestor = unsafe { parent.dangerous_flat_tree_parent() };
     }
+    let Some(transform) = transform else {
+        return Default::default();
+    };
+    let run_data = match run_data {
+        Some(run_data) => run_data,
+        None => Arc::clone(&texts[0].0.run_data),
+    };
 
     let range = run_data.map_dom_range_to_transformed_range((start..end.max(start)).into());
     let collapsed = range.start >= range.end;

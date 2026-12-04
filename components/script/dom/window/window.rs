@@ -117,6 +117,7 @@ use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState, NamedPropertyValue,
 };
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::HistoryBinding::History_Binding::HistoryMethods;
 use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
     ImageBitmapOptions, ImageBitmapSource,
@@ -165,6 +166,7 @@ use crate::dom::geolocation::Geolocation;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::history::History;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
+use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::idbfactory::IDBFactory;
 use crate::dom::inputevent::HitTestResult;
@@ -3450,7 +3452,15 @@ impl Window {
         Some(HitTestResult {
             node: from_opaque_node(item.node),
             dom_position_for_selection: result.dom_position_for_selection.map(|(node, offset)| {
-                RootedSelectionBoundary::new_with_utf32_offset(from_opaque_node(node), offset)
+                let node = from_opaque_node(node);
+                // Layout reports a caret on an otherwise empty line, ending in a `<br>`, as offset
+                // 0 in the `<br>`: the position is just before it.
+                if node.is::<HTMLBRElement>() &&
+                    let Some(parent) = node.GetParentNode()
+                {
+                    return RootedSelectionBoundary::new_with_utf16_offset(parent, node.index());
+                }
+                RootedSelectionBoundary::new_with_utf32_offset(node, offset)
             }),
             cursor: item.cursor,
             point_in_node: item.point_in_target,

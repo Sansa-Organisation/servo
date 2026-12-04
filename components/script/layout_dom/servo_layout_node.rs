@@ -257,8 +257,14 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
     }
 
     fn text_node_selection(&self) -> Option<RangeAny<Utf32CodeUnits>> {
-        // Pseudo-elements do not ever have a selection.
+        // Pseudo-elements do not ever have a selection, except a caret just before a `<br>`,
+        // painted in the newline that is its `::before`.
         if !self.pseudo_element_chain.is_empty() {
+            if self.pseudo_element_chain.primary == Some(PseudoElement::Before) &&
+                self.pseudo_element_chain.secondary.is_none()
+            {
+                return self.node.line_break_caret_for_layout();
+            }
             return None;
         }
 

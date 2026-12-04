@@ -294,6 +294,13 @@ impl<'dom> LayoutDom<'dom, Node> {
         Some(RangeAny::new(start, end))
     }
 
+    /// For a `<br>`, a caret at offset 0 of the newline it generates if the visible selection is
+    /// a caret just before it.
+    pub(crate) fn line_break_caret_for_layout(&self) -> Option<RangeAny<Utf32CodeUnits>> {
+        let selection = self.owner_doc_for_layout().visible_selection_for_layout()?;
+        (selection.caret_line_break_for_layout()? == *self).then(caret_at_start)
+    }
+
     pub(crate) fn text_node_paints_caret(&self) -> bool {
         self.parent_node_ref()
             .is_some_and(|parent| parent.is_text_container_of_single_line_input()) ||

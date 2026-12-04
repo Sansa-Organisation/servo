@@ -30,7 +30,8 @@ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayoutOptional};
+use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::comparator::compare_dom_positions;
 use crate::dom::document::Document;
@@ -85,6 +86,9 @@ pub(crate) struct Selection {
     /// Whether or not this [`Selection`] needs to remark DOM nodes with selection flags
     /// after a change to its underlying [`Range`].
     visible_selection_dirty: Cell<bool>,
+    /// The `<br>` the visible selection is a caret just before (or at offset 0 in). An otherwise
+    /// empty line ending in it shows the caret, in the newline it generates.
+    caret_line_break: MutNullableDom<Node>,
 }
 
 impl Selection {
@@ -98,6 +102,7 @@ impl Selection {
             direction: Cell::new(Direction::Directionless),
             has_scheduled_selectionchange_event: Cell::new(false),
             visible_selection_dirty: Cell::new(false),
+            caret_line_break: MutNullableDom::new(None),
         }
     }
 
@@ -348,6 +353,17 @@ impl Selection {
             flat_tree_selection.as_ref(),
             &self.document,
         );
+
+        // Lay out again the `<br>`s a caret moved off and onto, to paint it there.
+        let line_break = flat_tree_selection.as_ref().and_then(caret_line_break);
+        let previous_line_break = self.caret_line_break.get();
+        if previous_line_break.as_deref() != line_break.as_deref() {
+            for node in previous_line_break.iter().chain(line_break.iter()) {
+                node.dirty(no_gc, NodeDamage::Other);
+            }
+            self.caret_line_break.set(line_break.as_deref());
+        }
+
         self.set_visible_range(no_gc, flat_tree_selection);
     }
 
@@ -1457,6 +1473,30 @@ impl<'dom> LayoutDom<'dom, Selection> {
     pub(crate) fn range_for_layout(&self) -> Option<AtomicRef<'dom, SelectionRange>> {
         AtomicRef::filter_map(self.unsafe_get().visible_range.borrow(), Option::as_ref)
     }
+
+    /// See [`Selection::caret_line_break`].
+    #[expect(unsafe_code)]
+    pub(crate) fn caret_line_break_for_layout(&self) -> Option<LayoutDom<'dom, Node>> {
+        unsafe { self.unsafe_get().caret_line_break.to_layout() }
+    }
+}
+
+/// The `<br>` a collapsed visible selection is just before, or at offset 0 in.
+fn caret_line_break(selection: &FlatTreeSelection<'_>) -> Option<DomRoot<Node>> {
+    let (start, end) = (&selection.start, &selection.end);
+    let container: &Node = &start.container;
+    let end_container: &Node = &end.container;
+    if container != end_container || start.offset != end.offset {
+        return None;
+    }
+    if container.is::<HTMLBRElement>() {
+        return Some(DomRoot::from_ref(container));
+    }
+    if container.is::<CharacterData>() {
+        return None;
+    }
+    let child = container.children().nth(start.offset as usize)?;
+    child.is::<HTMLBRElement>().then_some(child)
 }
 
 enum FlatTreeNodePosition {

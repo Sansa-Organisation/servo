@@ -481,8 +481,11 @@ impl ClosestFragmentSearch {
             )
         };
 
+        // Generated text is no DOM position, except a caret placeholder: one on an otherwise
+        // empty line ending in a `<br>` is the position before that `<br>`, reported as offset 0
+        // in it.
         if let Some(tag) = text_fragment.base.tag.as_ref() &&
-            tag.pseudo_element_chain.is_empty() &&
+            (tag.pseudo_element_chain.is_empty() || text_fragment.is_empty_for_text_cursor) &&
             self.closest.as_ref().is_none_or(|closest_fragment| {
                 closest_fragment.should_replace(distance, point_in_vertical_bounds)
             })

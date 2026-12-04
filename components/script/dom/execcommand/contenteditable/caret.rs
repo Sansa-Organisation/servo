@@ -6,11 +6,12 @@
 //! (`contenteditable`): by character, word, line, page, to the start or end of a line, and to the
 //! start or end of the editing host.
 //!
-//! Positions are DOM positions in the editing host's rendered text nodes. Layout says where each
-//! one is painted (`Window::text_rects_query`) and which one is nearest to a point
+//! Positions are DOM positions in the editing host's rendered text nodes, and just before each
+//! `<br>` that ends an otherwise empty line (held here as offset 0 in the `<br>`). Layout says
+//! where each one is painted (`Window::text_rects_query`) and which one is nearest to a point
 //! (`Window::text_index_query_on_node_for_event`), so moves follow what is shown: collapsed white
 //! space is skipped, the end of one text node and the start of the next on the same line are one
-//! place, and lines are the lines as laid out, soft-wrapped ones included.
+//! place, and lines are the lines as laid out, soft-wrapped and empty ones included.
 
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -30,13 +31,16 @@ use servo_base::text::{AssumeUnder4GB, Utf16CodeUnits, Utf32CodeUnits, Utf32Code
 use style_traits::CSSPixel;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::characterdata::CharacterData;
+use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::range::abstractrange::bp_position;
 use crate::dom::text::Text;
 use crate::dom::{Document, Node, NodeTraits};
 
-/// A DOM position: a node and an offset in it (UTF-16 code units in a text node).
+/// A position: a node and an offset in it (UTF-16 code units in a text node; 0 in a `<br>`,
+/// for the DOM position just before it).
 type Position = (DomRoot<Node>, u32);
 
 thread_local! {
@@ -106,7 +110,7 @@ pub(crate) fn move_caret_in_editing_host(
             EditingMotion::DocumentStartOrEnd => Some(host_edge(&texts, forward)),
         },
     };
-    let Some((node, offset)) = to else {
+    let Some((node, offset)) = to.map(dom_position) else {
         return true;
     };
     let _ = if extend {
@@ -117,10 +121,11 @@ pub(crate) fn move_caret_in_editing_host(
     true
 }
 
-/// The text nodes in `host` that are rendered, in tree order.
+/// The nodes in `host` that hold caret positions, in tree order: the rendered text nodes, and
+/// the `<br>`s that end otherwise empty lines (which layout gives a caret placeholder).
 fn rendered_text_nodes(cx: &mut JSContext, host: &Node) -> Vec<DomRoot<Node>> {
     host.traverse_preorder(ShadowIncluding::No)
-        .filter(|node| node.is::<Text>() && node.len() > 0)
+        .filter(|node| (node.is::<Text>() && node.len() > 0) || is_line_break(node))
         .collect::<Vec<_>>()
         .into_iter()
         .filter(|node| {
@@ -131,6 +136,22 @@ fn rendered_text_nodes(cx: &mut JSContext, host: &Node) -> Vec<DomRoot<Node>> {
                 .is_empty()
         })
         .collect()
+}
+
+fn is_line_break(node: &Node) -> bool {
+    node.is::<HTMLBRElement>()
+}
+
+/// The DOM position of `position`: offset 0 in a `<br>` is just before it.
+fn dom_position(position: Position) -> Position {
+    let (node, offset) = &position;
+    if is_line_break(node) &&
+        let Some(parent) = node.GetParentNode()
+    {
+        let index = node.index();
+        return (parent, index + offset.min(&1));
+    }
+    position
 }
 
 fn text_of(node: &Node) -> String {
@@ -167,7 +188,7 @@ fn byte_of_utf16(text: &str, offset: u32) -> usize {
 /// Where the caret at `position` (in a text node) is painted.
 fn caret_rect(cx: &mut JSContext, position: &Position) -> Option<Rect<Au, CSSPixel>> {
     let (node, offset) = position;
-    if !node.is::<Text>() {
+    if !node.is::<Text>() && !is_line_break(node) {
         return None;
     }
     let offset = to_utf32(&text_of(node), *offset);
@@ -194,6 +215,12 @@ fn normalize(
     let (node, offset) = position;
     if texts.iter().any(|text| text == node) {
         return Some((node.clone(), *offset));
+    }
+    // Just before a `<br>` that holds a caret position.
+    if let Some(child) = node.children().nth(*offset as usize) &&
+        texts.contains(&child)
+    {
+        return Some((child, 0));
     }
     let after = texts.iter().find(|text| {
         bp_position(cx.no_gc(), text, 0, node, *offset) != Ordering::Less
@@ -279,6 +306,9 @@ fn character_beside(texts: &[DomRoot<Node>], position: &Position, forward: bool)
     if neighbour.0 == *node {
         return None;
     }
+    if is_line_break(&neighbour.0) {
+        return Some('\n');
+    }
     character_beside(texts, &neighbour, forward)
 }
 
@@ -304,12 +334,19 @@ fn word_edge(
     if character_beside(texts, &current, forward).is_none() {
         return Some(current);
     }
-    // A position inside the word, for layout's word segmentation.
-    let inside = if forward {
-        current.clone()
+    // A position inside the word, for layout's word segmentation: in the text node holding its
+    // first character in the direction of the move.
+    let mut inside = current.clone();
+    while if forward {
+        inside.1 >= inside.0.len()
     } else {
-        step(texts, &current, false)?
-    };
+        inside.1 == 0
+    } {
+        inside = step(texts, &inside, forward)?;
+    }
+    if !forward {
+        inside = step(texts, &inside, false)?;
+    }
     let (node, offset) = &inside;
     let offset = to_utf32(&text_of(node), *offset);
     let (start, end) = node.owner_window().query_text_segment(
@@ -341,6 +378,9 @@ fn nearest_position(cx: &mut JSContext, host: &Node, point: Point2D<Au, CSSPixel
     let (node, offset) = host
         .owner_window()
         .text_index_query_on_node_for_event(cx, host, point)?;
+    if is_line_break(&node) {
+        return Some((node, 0));
+    }
     let offset = to_utf16(&text_of(&node), offset);
     Some((node, offset))
 }

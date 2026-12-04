@@ -1764,6 +1764,7 @@ impl InlineFormattingContextLayout<'_> {
     fn defer_forced_line_break_at_character_offset(
         &mut self,
         caret_placeholder: &Option<CaretPlaceholder>,
+        caret_before_break: Option<CaretPlaceholder>,
     ) {
         // If the current portion of the unbreakable segment does not fit on the current line
         // we need to put it on a new line *before* actually triggering the hard line break.
@@ -1773,6 +1774,12 @@ impl InlineFormattingContextLayout<'_> {
                 false, /* forced_line_break */
                 false, /* for_block_level */
             );
+        }
+
+        // Used only if the line ends up without text: see
+        // `possibly_push_empty_text_run_to_line_for_text_caret`.
+        if self.current_line.caret_placeholder.is_none() {
+            self.current_line.caret_placeholder = caret_before_break;
         }
 
         // Defer the actual line break until we've cleared all ending inline boxes.
