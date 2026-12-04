@@ -3375,6 +3375,15 @@ impl Document {
         {
             return true;
         }
+        // Only a rendering update sends accessibility damage to layout. A reflow for scrolling or
+        // a query can leave nothing else to render (a scroll builds the display list), and the
+        // damage would wait for an unrelated change.
+        if !self.window().layout_blocked() &&
+            self.accessibility_active() &&
+            self.accessibility_data.borrow().has_pending_accessibility_damage()
+        {
+            return true;
+        }
 
         false
     }

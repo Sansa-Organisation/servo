@@ -100,6 +100,11 @@ impl AccessibilityData {
         pending_damage.0 |= damage;
     }
 
+    /// Whether some node has damage the accessibility tree hasn't seen yet.
+    pub(crate) fn has_pending_accessibility_damage(&self) -> bool {
+        !self.pending_damage.borrow().is_empty()
+    }
+
     /// Drain all pending accessibility damage so that it can be passed to the accessibility tree.
     pub(crate) fn drain_pending_accessibility_damage(
         &mut self,
