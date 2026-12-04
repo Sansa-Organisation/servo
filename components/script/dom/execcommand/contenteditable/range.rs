@@ -315,48 +315,87 @@ impl Range {
                             // or there is no value override for "createLink" and node's effective command value
                             // for "createLink" is not equal to override: take the action for "createLink", with value equal to override.
                             CommandName::CreateLink => {
-                                let value_override =
-                                    context_object.value_override(&CommandName::CreateLink);
-                                if value_override != optional_string {
-                                    CommandName::CreateLink.execute(
-                                        cx,
-                                        context_object,
-                                        selection,
-                                        optional_string.unwrap_or_default(),
-                                    );
+                                let Some(ref link) = optional_string else {
+                                    continue;
+                                };
+                                let differs = match context_object
+                                    .value_override(&CommandName::CreateLink)
+                                {
+                                    Some(value_override) => value_override != *link,
+                                    None => {
+                                        node.effective_command_value(&CommandName::CreateLink)
+                                            .as_ref() !=
+                                            Some(link)
+                                    },
+                                };
+                                if !differs {
+                                    continue;
                                 }
+                                CommandName::CreateLink.execute(
+                                    cx,
+                                    context_object,
+                                    selection,
+                                    link.clone(),
+                                );
                             },
                             // Step 2.4. Otherwise, if override is a string; and command is "fontSize";
                             // and either there is a value override for "fontSize" that is not equal to override,
                             // or there is no value override for "fontSize" and node's effective command value for "fontSize"
                             // is not loosely equivalent to override:
                             CommandName::FontSize => {
-                                let value_override =
-                                    context_object.value_override(&CommandName::FontSize);
-                                if value_override != optional_string ||
-                                    (value_override.is_none() &&
-                                        !CommandName::FontSize.are_loosely_equivalent_values(
-                                            node.effective_command_value(&CommandName::FontSize)
-                                                .as_ref(),
-                                            optional_string.as_ref(),
-                                        ))
+                                let Some(ref size) = optional_string else {
+                                    continue;
+                                };
+                                let differs = match context_object
+                                    .value_override(&CommandName::FontSize)
                                 {
-                                    // Step 2.5. Convert override to an integer number of pixels,
-                                    // and set override to the legacy font size for the result.
-                                    let pixels = optional_string
-                                        .and_then(|value| value.parse::<i32>().ok())
-                                        .map(|value| {
-                                            legacy_font_size_for(value as f32, context_object)
-                                        })
-                                        .unwrap_or(DOMString::from_static("7"));
-                                    // Step 2.6. Take the action for "fontSize", with value equal to override.
-                                    CommandName::FontSize.execute(
-                                        cx,
-                                        context_object,
-                                        selection,
-                                        pixels,
-                                    );
+                                    Some(value_override) => value_override != *size,
+                                    None => !CommandName::FontSize.are_loosely_equivalent_values(
+                                        node.effective_command_value(&CommandName::FontSize)
+                                            .as_ref(),
+                                        Some(size),
+                                    ),
+                                };
+                                if !differs {
+                                    continue;
                                 }
+                                // Step 2.5. Convert override to an integer number of pixels,
+                                // and set override to the legacy font size for the result.
+                                // (An override from a `<font size>` is a legacy size already.)
+                                let size = size.str();
+                                let size = size.trim();
+                                let keyword = match size {
+                                    "x-small" => Some(1),
+                                    "small" => Some(2),
+                                    "medium" => Some(3),
+                                    "large" => Some(4),
+                                    "x-large" => Some(5),
+                                    "xx-large" => Some(6),
+                                    "xxx-large" => Some(7),
+                                    _ => size.parse::<u8>().ok().filter(|size| (1..=7).contains(size)),
+                                };
+                                let legacy = match keyword {
+                                    Some(legacy) => DOMString::from(legacy.to_string()),
+                                    None => match size
+                                        .strip_suffix("px")
+                                        .unwrap_or(size)
+                                        .trim()
+                                        .parse::<f32>()
+                                    {
+                                        Ok(pixels) => legacy_font_size_for(
+                                            pixels.round(),
+                                            context_object,
+                                        ),
+                                        Err(_) => continue,
+                                    },
+                                };
+                                // Step 2.6. Take the action for "fontSize", with value equal to override.
+                                CommandName::FontSize.execute(
+                                    cx,
+                                    context_object,
+                                    selection,
+                                    legacy,
+                                );
                             },
                             // Step 2.2. Otherwise, if override is a string, and command is neither "createLink" nor "fontSize",
                             // and queryCommandValue(command) returns something not equivalent to override,
