@@ -4972,6 +4972,15 @@ impl VirtualMethods for Element {
                 self.upcast::<Node>()
                     .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
             },
+            // An editing host is a text area for assistive technology, and the text in it is its
+            // text runs' rather than static text of its own.
+            local_name!("contenteditable") => {
+                for node in self.upcast::<Node>().traverse_preorder(ShadowIncluding::No) {
+                    if node.is::<Element>() || node.is::<Text>() {
+                        node.add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
+                    }
+                }
+            },
             // Attributes accessibility names and states come from.
             ref name if name.starts_with("aria-") ||
                 matches!(

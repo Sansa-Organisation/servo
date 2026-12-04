@@ -4035,6 +4035,7 @@ impl Window {
             use crate::dom::html::form_controls::htmlselectelement::HTMLSelectElement;
             use crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement;
             use crate::dom::html::form_controls::text_control::TextControlElement;
+            use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
             match action_request.action {
                 // Pressing a `<select>` opens its menu, as clicking it does (a synthetic click
                 // isn't trusted, so it wouldn't).
@@ -4046,6 +4047,50 @@ impl Window {
                 },
                 Action::Click => {
                     target.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
+                },
+                // The same in an editing host (`contenteditable`): replacing its text selects all
+                // of it first. It takes focus, as it would to be typed in.
+                Action::SetValue | Action::ReplaceSelectedText if target.is_editing_host() => {
+                    let Some(accesskit::ActionData::Value(text)) = action_request.data.clone() else {
+                        continue;
+                    };
+                    self.focus_editing_host_for_accessibility(cx, &target);
+                    if action_request.action == Action::SetValue &&
+                        let Some(selection) = self.Document().GetSelection(cx)
+                    {
+                        let _ = selection.SelectAllChildren(cx, &target);
+                    }
+                    let edit = if text.is_empty() {
+                        embedder_traits::EditingAction::Backspace(embedder_traits::EditingMotion::Character)
+                    } else {
+                        embedder_traits::EditingAction::InsertText(text.into())
+                    };
+                    crate::dom::document::editing::EditingContext::Document(self.Document())
+                        .perform_editing_action(cx, edit);
+                },
+                // Moving the caret or selecting in an editing host. Layout gives each position as
+                // the index of its node among the host's nodes in tree order (0 is the host) and
+                // the offset in that node (UTF-16 code units in text, children in an element).
+                Action::SetTextSelection if target.is_editing_host() => {
+                    let Some(accesskit::ActionData::SetTextSelection(selection)) = action_request.data else {
+                        continue;
+                    };
+                    let nodes: Vec<DomRoot<Node>> =
+                        target.traverse_preorder(crate::dom::iterators::ShadowIncluding::No).collect();
+                    let position = |position: accesskit::TextPosition| {
+                        let node = nodes.get(usize::try_from(position.node.0).ok()?)?;
+                        let offset = u32::try_from(position.character_index).ok()?.min(node.len());
+                        Some((DomRoot::from_ref(&**node), offset))
+                    };
+                    let (Some((anchor, anchor_offset)), Some((focus, focus_offset))) =
+                        (position(selection.anchor), position(selection.focus))
+                    else {
+                        continue;
+                    };
+                    self.focus_editing_host_for_accessibility(cx, &target);
+                    if let Some(selection) = self.Document().GetSelection(cx) {
+                        let _ = selection.SetBaseAndExtent(cx, &anchor, anchor_offset, &focus, focus_offset);
+                    }
                 },
                 // Setting a text field's text, or replacing its selection, edits it as typing
                 // does: `beforeinput` and `input` fire, and it can be undone.
@@ -4112,6 +4157,18 @@ impl Window {
                 },
                 _ => {},
             }
+        }
+    }
+
+    /// Focus an editing host assistive technology edits or moves the caret in, unless it (or
+    /// something in it) has focus.
+    fn focus_editing_host_for_accessibility(&self, cx: &mut JSContext, host: &Node) {
+        let focused = self
+            .Document()
+            .GetActiveElement()
+            .is_some_and(|element| host.is_inclusive_ancestor_of(element.upcast()));
+        if !focused {
+            host.run_the_focusing_steps(cx, None, FocusTrigger::Keyboard);
         }
     }
 

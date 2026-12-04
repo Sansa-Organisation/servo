@@ -78,6 +78,25 @@ impl<'dom> ServoLayoutNode<'dom> {
         TrustedNodeAddress(self.node.unsafe_get() as *const Node as *const std::ffi::c_void)
     }
 
+    /// Accessibility: whether this node is inside an editing host (`contenteditable`).
+    pub fn accessibility_is_editable(&self) -> bool {
+        self.node.is_editable_for_layout()
+    }
+
+    /// Accessibility: whether this node is an editing host (`contenteditable` on an element whose
+    /// parent isn't editable).
+    pub fn accessibility_is_editing_host(&self) -> bool {
+        self.pseudo_element_chain.is_empty() && self.node.is_editing_host_for_layout()
+    }
+
+    /// Accessibility: the document's visible selection as its anchor and focus (container and
+    /// UTF-16 offset), in the flat tree.
+    pub fn accessibility_document_selection(&self) -> Option<((Self, u32), (Self, u32))> {
+        let ((anchor, anchor_offset), (focus, focus_offset)) =
+            self.node.document_selection_for_accessibility()?;
+        Some(((anchor.into(), anchor_offset), (focus.into(), focus_offset)))
+    }
+
     /// Get the first child of this node.
     ///
     /// # Safety

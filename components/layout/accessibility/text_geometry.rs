@@ -81,58 +81,21 @@ fn geometry_from_text_fragments(
         if !Arc::ptr_eq(&text.run_data, run_data) {
             continue;
         }
-        let rect = Rect::new(
-            rect.min_x().to_f64_px(),
-            rect.min_y().to_f64_px(),
-            rect.max_x().to_f64_px(),
-            rect.max_y().to_f64_px(),
-        );
-        let middle = (rect.y0 + rect.y1) / 2.0;
-        let line = match lines.iter().position(|line| line.y0 <= middle && middle < line.y1) {
-            Some(line) => {
-                lines[line] = lines[line].union(rect);
-                line
-            },
-            None => {
-                lines.push(rect);
-                lines.len() - 1
-            },
-        };
+        let rect = fragment_rect(rect);
+        let line = line_of(&mut lines, rect);
         if text.is_empty_for_text_cursor {
             continue;
         }
 
-        // As the caret is painted: each glyph's advance, shared by the characters it covers.
-        let mut index = text.character_range_in_dom_node.start.0 as usize;
-        let mut x = rect.x0;
-        for glyph_store in text.glyphs.iter() {
-            for glyph in glyph_store.glyphs() {
-                let mut advance = glyph.advance();
-                if glyph.char_is_word_separator() {
-                    advance += text.justification_adjustment;
-                }
-                let advance = advance.to_f64_px();
-                let count = (glyph.character_count().0 as usize).max(1);
-                let width = advance / count as f64;
-                if transformed.len() < index + count {
-                    transformed.resize(index + count, None);
-                }
-                for (offset, slot) in transformed[index..index + count].iter_mut().enumerate() {
-                    *slot = Some((line, x + width * offset as f64, width));
-                }
-                index += glyph.character_count().0 as usize;
-                x += advance;
+        for (index, x, width) in character_boxes(text, rect.x0) {
+            if transformed.len() <= index {
+                transformed.resize(index + 1, None);
             }
+            transformed[index] = Some((line, x, width));
         }
     }
 
-    // Lines top to bottom.
-    let mut order: Vec<usize> = (0..lines.len()).collect();
-    order.sort_by(|&a, &b| lines[a].y0.total_cmp(&lines[b].y0));
-    let mut rank = vec![0; lines.len()];
-    for (new, &old) in order.iter().enumerate() {
-        rank[old] = new;
-    }
+    let (lines, rank) = top_to_bottom(lines);
 
     // Each character of the field's text, through white space processing and `text-transform`.
     let characters = (0..character_count)
@@ -146,8 +109,67 @@ fn geometry_from_text_fragments(
             Some(CharacterGeometry { line: rank[line], x, width })
         })
         .collect();
-    FieldTextGeometry {
-        lines: order.into_iter().map(|line| lines[line]).collect(),
-        characters,
+    FieldTextGeometry { lines, characters }
+}
+
+/// The line `rect` (a text fragment's) is on, adding one if it is on none yet: fragments whose
+/// vertical middle falls within a line are on it (a fallback font can make a fragment taller or
+/// shorter than its neighbours).
+pub(super) fn line_of(lines: &mut Vec<Rect>, rect: Rect) -> usize {
+    let middle = (rect.y0 + rect.y1) / 2.0;
+    match lines.iter().position(|line| line.y0 <= middle && middle < line.y1) {
+        Some(line) => {
+            lines[line] = lines[line].union(rect);
+            line
+        },
+        None => {
+            lines.push(rect);
+            lines.len() - 1
+        },
     }
+}
+
+/// `lines` sorted top to bottom, and each line's index in that order.
+pub(super) fn top_to_bottom(lines: Vec<Rect>) -> (Vec<Rect>, Vec<usize>) {
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by(|&a, &b| lines[a].y0.total_cmp(&lines[b].y0));
+    let mut rank = vec![0; lines.len()];
+    for (new, &old) in order.iter().enumerate() {
+        rank[old] = new;
+    }
+    (order.into_iter().map(|line| lines[line]).collect(), rank)
+}
+
+/// Where each character of a text fragment starting at `x` is, as the caret is painted (each
+/// glyph's advance shared by the characters it covers): (its index in the run's transformed text,
+/// x, width).
+pub(super) fn character_boxes(text: &TextFragment, x: f64) -> Vec<(usize, f64, f64)> {
+    let mut boxes = Vec::new();
+    let mut index = text.character_range_in_dom_node.start.0 as usize;
+    let mut x = x;
+    for glyph_store in text.glyphs.iter() {
+        for glyph in glyph_store.glyphs() {
+            let mut advance = glyph.advance();
+            if glyph.char_is_word_separator() {
+                advance += text.justification_adjustment;
+            }
+            let advance = advance.to_f64_px();
+            let count = (glyph.character_count().0 as usize).max(1);
+            let width = advance / count as f64;
+            boxes.extend((0..count).map(|offset| (index + offset, x + width * offset as f64, width)));
+            index += glyph.character_count().0 as usize;
+            x += advance;
+        }
+    }
+    boxes
+}
+
+/// A text fragment's rectangle as an AccessKit one.
+pub(super) fn fragment_rect(rect: &PhysicalRect<Au>) -> Rect {
+    Rect::new(
+        rect.min_x().to_f64_px(),
+        rect.min_y().to_f64_px(),
+        rect.max_x().to_f64_px(),
+        rect.max_y().to_f64_px(),
+    )
 }

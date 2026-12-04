@@ -26,6 +26,7 @@ use web_atoms::{LocalName, local_name, ns};
 use webrender_api::units::LayoutVector2D;
 
 use super::accessibility_tree::{AccessibilityTree, AccessibilityUpdate, TreeChange};
+use super::editable_text::{HostPosition, editable_text};
 use super::text_geometry::field_text_geometry;
 use super::text_runs::{FieldTextGeometry, FieldTextRun, field_text_runs, selection_in_utf16};
 use crate::ArcRefCell;
@@ -117,6 +118,11 @@ pub(super) struct AccessibilityNode {
     field_text: Option<(String, bool, Option<(usize, usize)>)>,
     /// Where a text field's characters are laid out (from layout), for its text runs.
     text_geometry: Option<FieldTextGeometry>,
+    /// An editing host (`contenteditable`) shown as a text area: its text, geometry and selection
+    /// come from layout (see [`super::editable_text`]).
+    editing_host: bool,
+    /// An editing host's DOM position for each place in its text, to set the selection there.
+    editable_positions: Vec<HostPosition>,
 }
 
 impl AccessibilityNode {
@@ -139,6 +145,8 @@ impl AccessibilityNode {
             text_runs: Vec::new(),
             field_text: None,
             text_geometry: None,
+            editing_host: false,
+            editable_positions: Vec::new(),
         }
     }
 
@@ -174,6 +182,12 @@ impl AccessibilityNode {
             ));
             local_damage
                 .insert(self.update_node_from_layout(&dom_node, damage, hidden, context, update));
+            if self.editing_host &&
+                !hidden &&
+                damage.intersects(AccessibilityDamage::Node | AccessibilityDamage::Layout)
+            {
+                local_damage.insert(self.update_editable_text(&dom_node, context));
+            }
 
             if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged) {
                 children_changed = true;
@@ -385,7 +399,8 @@ impl AccessibilityNode {
             local_damage.insert(self.set_value(&text_content));
             // Whitespace between elements is no text to read out. (It still separates words in
             // names computed from contents: see `label_from_descendants`.)
-            if text_content.trim().is_empty() {
+            // Text in an editing host is its text runs' (the host is a text area).
+            if text_content.trim().is_empty() || dom_node.accessibility_is_editable() {
                 local_damage.insert(self.set_hidden());
             } else {
                 local_damage.insert(self.clear_hidden());
@@ -462,7 +477,11 @@ impl AccessibilityNode {
             None => self.clear_bounds(),
         }
 
-        // A text field's characters, for its text runs' positions and soft-wrapped lines.
+        // A text field's characters, for its text runs' positions and soft-wrapped lines. (An
+        // editing host's come with its text: see `update_editable_text`.)
+        if self.editing_host {
+            return local_damage;
+        }
         let character_count = self.field_text.as_ref().map(|(text, ..)| text.chars().count());
         let geometry = character_count
             .and_then(|count| field_text_geometry(dom_node, context, count));
@@ -473,6 +492,71 @@ impl AccessibilityNode {
             }
         }
         local_damage
+    }
+
+    /// Update an editing host's text, geometry and selection from layout, and its text runs.
+    fn update_editable_text(
+        &mut self,
+        dom_node: &ServoLayoutNode<'_>,
+        context: &AccessibilityContext,
+    ) -> LocalAccessibilityDamage {
+        let editable = editable_text(dom_node, context).unwrap_or_default();
+        let multiline = self.role() == Role::MultilineTextInput;
+        let field_text = Some((editable.text.clone(), multiline, editable.selection));
+        if field_text == self.field_text &&
+            editable.geometry == self.text_geometry &&
+            editable.positions == self.editable_positions
+        {
+            return LocalAccessibilityDamage::empty();
+        }
+        if self.accesskit_node.value() != Some(editable.text.as_str()) {
+            self.accesskit_node.set_value(editable.text);
+            self.dirty_state |= DirtyState::Updated;
+        }
+        self.field_text = field_text;
+        self.text_geometry = editable.geometry;
+        self.editable_positions = editable.positions;
+        if self.refresh_text_runs() {
+            self.dirty_state |= DirtyState::Updated;
+        }
+        if self.dirty_state.updated() {
+            LocalAccessibilityDamage::TextChanged
+        } else {
+            LocalAccessibilityDamage::empty()
+        }
+    }
+
+    /// An editing host's DOM positions for a selection in UTF-16 offsets into its text (see
+    /// [`Self::text_selection_in_utf16`]): each as its node's index among the host's nodes in tree
+    /// order (in `node`) and the offset in that node (in `character_index`), for script.
+    pub(super) fn editable_selection_in_dom(
+        &self,
+        selection: accesskit::TextSelection,
+    ) -> Option<accesskit::TextSelection> {
+        if !self.editing_host {
+            return Some(selection);
+        }
+        let text = self.accesskit_node.value()?;
+        let position = |position: accesskit::TextPosition| {
+            let mut units = 0;
+            let mut index = text.chars().count();
+            for (scalar, character) in text.chars().enumerate() {
+                if units >= position.character_index {
+                    index = scalar;
+                    break;
+                }
+                units += character.len_utf16();
+            }
+            let &(node, offset) = self.editable_positions.get(index)?;
+            Some(accesskit::TextPosition {
+                node: NodeId(node.into()),
+                character_index: offset as usize,
+            })
+        };
+        Some(accesskit::TextSelection {
+            anchor: position(selection.anchor)?,
+            focus: position(selection.focus)?,
+        })
     }
 
     /// Remake a text field's text runs and its text selection from its text and geometry. Returns
@@ -668,21 +752,33 @@ impl AccessibilityNode {
             Role::TextInput | Role::MultilineTextInput | Role::SearchInput | Role::EmailInput |
                 Role::UrlInput | Role::PhoneNumberInput | Role::NumberInput | Role::SpinButton
         );
+        // An editing host is a text area whose text comes from layout (`update_editable_text`).
+        let was_editing_host = self.editing_host;
+        self.editing_host = is_text_field && element.as_node().accessibility_is_editing_host();
+        if !self.editing_host {
+            self.editable_positions.clear();
+        }
         // A closed `<select>` (a pop-up button) has the option it shows as its value.
         let value = element
             .accessibility_text_value()
             .filter(|_| is_text_field)
             .or_else(|| element.accessibility_select_value().filter(|_| role == Role::ComboBox));
-        match value.clone() {
-            Some(value) => self.accesskit_node.set_value(value),
-            None if role != Role::Label => self.accesskit_node.clear_value(),
-            None => {},
+        let mut text_runs_changed = false;
+        if !self.editing_host {
+            match value.clone() {
+                Some(value) => self.accesskit_node.set_value(value),
+                None if role != Role::Label => self.accesskit_node.clear_value(),
+                None => {},
+            }
+            // Its text as text runs, and where the caret or selection is (while it has focus).
+            self.field_text = value.filter(|_| is_text_field).map(|text| {
+                (text, role == Role::MultilineTextInput, element.accessibility_text_selection())
+            });
+            if was_editing_host {
+                self.text_geometry = None;
+            }
+            text_runs_changed = self.refresh_text_runs();
         }
-        // Its text as text runs, and where the caret or selection is (while it has focus).
-        self.field_text = value.filter(|_| is_text_field).map(|text| {
-            (text, role == Role::MultilineTextInput, element.accessibility_text_selection())
-        });
-        let text_runs_changed = self.refresh_text_runs();
         match attr(&local_name!("placeholder")).filter(|_| is_text_field || role == Role::PasswordInput) {
             Some(placeholder) => self.accesskit_node.set_placeholder(placeholder),
             None => self.accesskit_node.clear_placeholder(),
@@ -1243,6 +1339,8 @@ fn role_from_dom_node(dom_node: &ServoLayoutNode<'_>) -> Role {
     if let Some(dom_element) = dom_node.as_element() {
         aria_widget_role(&dom_element)
             .or_else(|| role_from_role_attribute(&dom_element))
+            // An editing host (`contenteditable`) is a text area, as in other engines.
+            .or_else(|| dom_node.accessibility_is_editing_host().then_some(Role::MultilineTextInput))
             .or_else(|| html_control_role(&dom_element))
             .unwrap_or_else(|| {
                 let local_name = dom_element.local_name().to_ascii_lowercase();

@@ -757,13 +757,14 @@ impl<'update> AccessibilityUpdate<'update> {
                 continue;
             };
             // Script can't read positions in a text field's text runs (they aren't DOM nodes), so
-            // a selection is passed as UTF-16 offsets into the field's text.
+            // a selection is passed as UTF-16 offsets into the field's text, or, in an editing
+            // host, as DOM positions inside it.
             let data = match (action.action, action.data) {
                 (Action::SetTextSelection, Some(ActionData::SetTextSelection(selection))) => {
-                    let Some(selection) = tree
-                        .node_for_id(action.target_node)
-                        .and_then(|node| node.borrow().text_selection_in_utf16(selection))
-                    else {
+                    let Some(selection) = tree.node_for_id(action.target_node).and_then(|node| {
+                        let node = node.borrow();
+                        node.editable_selection_in_dom(node.text_selection_in_utf16(selection)?)
+                    }) else {
                         continue;
                     };
                     Some(ActionData::SetTextSelection(selection))

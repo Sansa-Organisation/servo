@@ -307,9 +307,35 @@ impl<'dom> LayoutDom<'dom, Node> {
             self.is_editable_for_layout()
     }
 
+    /// Whether this element is an editing host: its `contenteditable` attribute makes it editable
+    /// and its parent isn't (read from attributes as layout may).
+    pub(crate) fn is_editing_host_for_layout(&self) -> bool {
+        let Some(element) = self.downcast::<Element>() else {
+            return false;
+        };
+        let editable = element
+            .get_attr_val_for_layout(&ns!(), &local_name!("contenteditable"))
+            .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "" | "true" | "plaintext-only"));
+        editable && !self.is_editable_for_layout()
+    }
+
+    /// Accessibility: the document's visible selection as its anchor and focus (container and
+    /// UTF-16 offset), in the flat tree.
+    #[expect(unsafe_code)]
+    pub(crate) fn document_selection_for_accessibility(
+        &self,
+    ) -> Option<((LayoutDom<'dom, Node>, u32), (LayoutDom<'dom, Node>, u32))> {
+        let selection = self.owner_doc_for_layout().visible_selection_for_layout()?;
+        let backwards = selection.is_backwards_for_layout();
+        let range = selection.range_for_layout()?;
+        let start = (unsafe { range.start.container.to_layout() }, range.start.offset);
+        let end = (unsafe { range.end.container.to_layout() }, range.end.offset);
+        Some(if backwards { (end, start) } else { (start, end) })
+    }
+
     /// Whether this node is inside an editing host (`contenteditable`), read from attributes as
     /// layout may: the nearest ancestor element with a `contenteditable` attribute decides.
-    fn is_editable_for_layout(&self) -> bool {
+    pub(crate) fn is_editable_for_layout(&self) -> bool {
         let mut current = self.parent_node_ref();
         while let Some(node) = current {
             if let Some(element) = node.downcast::<Element>() &&

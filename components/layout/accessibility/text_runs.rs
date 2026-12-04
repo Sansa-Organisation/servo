@@ -149,7 +149,15 @@ pub(super) fn field_text_runs(
         // A hard line break stays at the end of the line it ends, wherever layout put it.
         let breaks_line = multiline && is_line_break(&text[start..end]);
         let scalar_range = if breaks_line { 0..0 } else { scalar_offset..scalar_offset + scalars };
-        let placed = geometry.map(|geometry| place_character(geometry, scalar_range, previous_end));
+        let mut placed = geometry.map(|geometry| place_character(geometry, scalar_range, previous_end));
+        // An empty line's hard break sits at the start of its own line (the one after the line
+        // the break before ended), not where the previous character ended.
+        if breaks_line &&
+            ended_line &&
+            let (Some(geometry), Some(line)) = (geometry, run_line)
+        {
+            placed = Some(line_rect(geometry, line).map(|rect| (line, rect.x0, 0.0)));
+        }
         let line = placed.flatten().map(|(line, ..)| line);
         if !lengths.is_empty() && line.is_some() && run_line.is_some() && line != run_line {
             // A soft-wrapped line starts here.
@@ -414,6 +422,24 @@ mod tests {
         // Selections still map to UTF-16 offsets across soft-wrapped runs.
         let utf16 = selection_in_utf16(field, text, &runs, selection.unwrap()).unwrap();
         assert_eq!(utf16.anchor.character_index, 10);
+
+        // An empty line between two lines is on its own line.
+        let two_lines = "ab\n\ncd";
+        let two_lines_geometry = monospace(two_lines, &[]);
+        let (runs, selection) =
+            field_text_runs(field, two_lines, true, Some((3, 3)), Some(&two_lines_geometry));
+        assert_eq!(
+            summary(&runs),
+            vec![
+                ("ab\n".to_owned(), 3, vec![0], false),
+                ("\n".to_owned(), 1, vec![], false),
+                ("cd".to_owned(), 2, vec![0], false),
+            ]
+        );
+        assert_eq!(runs[1].node.bounds(), Some(Rect::new(100.0, 70.0, 100.0, 90.0)));
+        assert_eq!(runs[2].node.bounds(), Some(Rect::new(100.0, 90.0, 120.0, 110.0)));
+        let caret = TextPosition { node: runs[1].id, character_index: 0 };
+        assert_eq!(selection, Some(TextSelection { anchor: caret, focus: caret }));
 
         // Without geometry the same text is one line until its hard break.
         let (runs, _) = field_text_runs(field, text, true, None, None);

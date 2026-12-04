@@ -9,7 +9,7 @@ use atomic_refcell::{AtomicRef, AtomicRefCell};
 use bitflags::bitflags;
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
-use layout_api::QueryMsg;
+use layout_api::{AccessibilityDamage, QueryMsg};
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
@@ -362,6 +362,29 @@ impl Selection {
                 node.dirty(no_gc, NodeDamage::Other);
             }
             self.caret_line_break.set(line_break.as_deref());
+        }
+
+        // An editing host's accessibility node carries its caret and selection: update the hosts
+        // the selection left and the ones it is now in.
+        let mut hosts: Vec<DomRoot<Node>> = Vec::new();
+        {
+            let previous = self.visible_range.borrow();
+            let previous = previous
+                .iter()
+                .flat_map(|range| [DomRoot::from_ref(&*range.start.container), DomRoot::from_ref(&*range.end.container)]);
+            let current = flat_tree_selection.iter().flat_map(|selection| {
+                [DomRoot::from_ref(&**selection.start.container), DomRoot::from_ref(&**selection.end.container)]
+            });
+            for container in previous.chain(current) {
+                if let Some(host) = container.editing_host_of() &&
+                    !hosts.contains(&host)
+                {
+                    hosts.push(host);
+                }
+            }
+        }
+        for host in hosts {
+            host.add_pending_accessibility_damage(no_gc, AccessibilityDamage::Node);
         }
 
         self.set_visible_range(no_gc, flat_tree_selection);
@@ -1472,6 +1495,11 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
 impl<'dom> LayoutDom<'dom, Selection> {
     pub(crate) fn range_for_layout(&self) -> Option<AtomicRef<'dom, SelectionRange>> {
         AtomicRef::filter_map(self.unsafe_get().visible_range.borrow(), Option::as_ref)
+    }
+
+    /// Whether the focus comes before the anchor.
+    pub(crate) fn is_backwards_for_layout(&self) -> bool {
+        matches!(self.unsafe_get().direction.get(), Direction::Backwards)
     }
 
     /// See [`Selection::caret_line_break`].
