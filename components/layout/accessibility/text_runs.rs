@@ -5,18 +5,41 @@
 //! A text field's text as AccessKit text runs, so that assistive technology can move through it by
 //! character, word and line, and read and set the caret and the selection ("text ranges").
 
-use accesskit::{NodeId, Role, TextPosition, TextSelection};
+use accesskit::{NodeId, Rect, Role, TextDirection, TextPosition, TextSelection};
 use icu_segmenter::{GraphemeClusterSegmenter, WordSegmenter};
 
 /// AccessKit counts word starts in a `u8`, so a run holds at most this many characters; a longer
 /// line is split into several runs linked as one line.
 const MAX_CHARACTERS_PER_RUN: usize = 255;
 
+/// Where a text field's characters are laid out, from its text fragments: in CSS pixels relative to
+/// the document origin, like the field's bounds. Only for horizontal, left-to-right fields.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct FieldTextGeometry {
+    /// The field's lines as laid out, top to bottom, soft-wrapped lines included.
+    pub(super) lines: Vec<Rect>,
+    /// For each Unicode scalar value of the field's text, where it is (`None` if it has no glyph,
+    /// like a hard line break).
+    pub(super) characters: Vec<Option<CharacterGeometry>>,
+}
+
+/// Where one character of a field is laid out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CharacterGeometry {
+    /// Its line, an index into [`FieldTextGeometry::lines`].
+    pub(super) line: usize,
+    /// Where it starts, from the document's left edge.
+    pub(super) x: f64,
+    /// Its advance.
+    pub(super) width: f64,
+}
+
 /// One line of a text field's text, or a piece of a long line.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FieldTextRun {
     pub(super) id: NodeId,
-    /// The `TextRun` node, without bounds (it takes its field's when it is sent).
+    /// The `TextRun` node. Without the field's geometry it has no bounds, and takes its field's
+    /// when it is sent.
     pub(super) node: accesskit::Node,
     /// Where this run starts in the field's text, in bytes.
     start: usize,
@@ -36,11 +59,16 @@ fn is_line_break(character: &str) -> bool {
 /// field), and a run has at most [`MAX_CHARACTERS_PER_RUN`] characters (grapheme clusters, as
 /// carets move). Also returns `selection` (start and end in Unicode scalar values, as layout has
 /// it) as AccessKit positions.
+///
+/// With the field's `geometry`, a soft-wrapped line also starts a new run, and each run gets its
+/// bounds and the position and width of each character, so assistive technology can frame a
+/// character or a word, and find the character at a point.
 pub(super) fn field_text_runs(
     field: NodeId,
     text: &str,
     multiline: bool,
     selection: Option<(usize, usize)>,
+    geometry: Option<&FieldTextGeometry>,
 ) -> (Vec<FieldTextRun>, Option<TextSelection>) {
     // Characters, by byte range. A cluster too long for AccessKit's `u8` lengths is split into its
     // scalar values.
@@ -73,14 +101,36 @@ pub(super) fn field_text_runs(
     let mut run_start = 0;
     let mut lengths: Vec<u8> = Vec::new();
     let mut words: Vec<u8> = Vec::new();
+    // With geometry: the run's line, and where each of its characters starts and how wide it is.
+    let mut run_line: Option<usize> = None;
+    let mut boxes: Vec<(f64, f64)> = Vec::new();
     let mut continues_line = false;
     let mut ended_line = false;
-    let mut push_run = |runs: &mut Vec<FieldTextRun>, end: usize, lengths: &mut Vec<u8>, words: &mut Vec<u8>, continues_line: bool| {
+    let mut push_run = |runs: &mut Vec<FieldTextRun>,
+                        end: usize,
+                        lengths: &mut Vec<u8>,
+                        words: &mut Vec<u8>,
+                        line: Option<usize>,
+                        boxes: &mut Vec<(f64, f64)>,
+                        continues_line: bool| {
         let id = text_run_id(field, runs.len());
         let mut node = accesskit::Node::new(Role::TextRun);
         node.set_value(&text[run_start..end]);
+        let complete = boxes.len() == lengths.len();
         node.set_character_lengths(std::mem::take(lengths));
         node.set_word_starts(std::mem::take(words));
+        let boxes = std::mem::take(boxes);
+        if let Some(geometry) = geometry.filter(|_| complete) &&
+            let Some(line) = line.and_then(|line| line_rect(geometry, line))
+        {
+            // The run spans its characters on its line; an empty one sits at the line's start.
+            let left = boxes.first().map_or(line.x0, |&(x, _)| x);
+            let right = boxes.iter().map(|&(x, width)| x + width).fold(left, f64::max);
+            node.set_bounds(Rect::new(left, line.y0, right, line.y1));
+            node.set_text_direction(TextDirection::LeftToRight);
+            node.set_character_positions(boxes.iter().map(|&(x, _)| (x - left) as f32).collect::<Vec<_>>());
+            node.set_character_widths(boxes.iter().map(|&(_, width)| width as f32).collect::<Vec<_>>());
+        }
         if continues_line && let Some(previous) = runs.last_mut() {
             previous.node.set_next_on_line(id);
             node.set_previous_on_line(previous.id);
@@ -92,10 +142,29 @@ pub(super) fn field_text_runs(
     let targets = selection.map(|(start, end)| [start, end]);
     let mut positions: [Option<(usize, usize)>; 2] = [None, None];
     let mut scalar_offset = 0;
+    // Where the previous character ended, for one without a glyph: (line, x).
+    let mut previous_end: Option<(usize, f64)> = None;
     for (start, end) in characters {
-        if lengths.len() == MAX_CHARACTERS_PER_RUN {
-            push_run(&mut runs, start, &mut lengths, &mut words, continues_line);
+        let scalars = text[start..end].chars().count();
+        // A hard line break stays at the end of the line it ends, wherever layout put it.
+        let breaks_line = multiline && is_line_break(&text[start..end]);
+        let scalar_range = if breaks_line { 0..0 } else { scalar_offset..scalar_offset + scalars };
+        let placed = geometry.map(|geometry| place_character(geometry, scalar_range, previous_end));
+        let line = placed.flatten().map(|(line, ..)| line);
+        if !lengths.is_empty() && line.is_some() && run_line.is_some() && line != run_line {
+            // A soft-wrapped line starts here.
+            push_run(&mut runs, start, &mut lengths, &mut words, run_line, &mut boxes, continues_line);
+            continues_line = false;
+        } else if lengths.len() == MAX_CHARACTERS_PER_RUN {
+            push_run(&mut runs, start, &mut lengths, &mut words, run_line, &mut boxes, continues_line);
             continues_line = true;
+        }
+        if lengths.is_empty() {
+            run_line = line;
+        }
+        if let Some((line, x, width)) = placed.flatten() {
+            boxes.push((x, width));
+            previous_end = Some((line, x + width));
         }
         if let Some(targets) = targets {
             for (position, target) in positions.iter_mut().zip(targets) {
@@ -109,16 +178,19 @@ pub(super) fn field_text_runs(
             words.push(lengths.len() as u8);
         }
         lengths.push((end - start) as u8);
-        scalar_offset += text[start..end].chars().count();
-        ended_line = multiline && is_line_break(&text[start..end]);
+        scalar_offset += scalars;
+        ended_line = breaks_line;
         if ended_line {
-            push_run(&mut runs, end, &mut lengths, &mut words, continues_line);
+            push_run(&mut runs, end, &mut lengths, &mut words, run_line, &mut boxes, continues_line);
             continues_line = false;
+            // The next line, even if it is empty.
+            run_line = run_line.map(|line| line + 1);
         }
     }
     // The rest of the text; an empty field, and an empty last line, get an empty run.
     if !lengths.is_empty() || runs.is_empty() || ended_line {
-        push_run(&mut runs, text.len(), &mut lengths, &mut words, continues_line);
+        let line = if runs.is_empty() && lengths.is_empty() { Some(0) } else { run_line };
+        push_run(&mut runs, text.len(), &mut lengths, &mut words, line, &mut boxes, continues_line);
     }
 
     let end_of_text = || {
@@ -134,6 +206,45 @@ pub(super) fn field_text_runs(
         focus: position(positions[1].unwrap_or_else(end_of_text)),
     });
     (runs, selection)
+}
+
+/// Where the character made of the scalar values `scalars` is: (line, x, width). Its glyphs are on
+/// the line of its first one; a character without any (a hard line break) sits where the previous
+/// one ended, with no width.
+fn place_character(
+    geometry: &FieldTextGeometry,
+    scalars: std::ops::Range<usize>,
+    previous_end: Option<(usize, f64)>,
+) -> Option<(usize, f64, f64)> {
+    let mut placed: Option<(usize, f64, f64)> = None;
+    for character in geometry.characters.get(scalars).into_iter().flatten().flatten() {
+        placed = Some(match placed {
+            None => (character.line, character.x, character.x + character.width),
+            Some((line, left, right)) if line == character.line => {
+                (line, left.min(character.x), right.max(character.x + character.width))
+            },
+            Some(placed) => placed,
+        });
+    }
+    match placed {
+        Some((line, left, right)) => Some((line, left, right - left)),
+        None => {
+            let (line, x) = previous_end
+                .or_else(|| geometry.lines.first().map(|line| (0, line.x0)))?;
+            Some((line, x, 0.0))
+        },
+    }
+}
+
+/// The rectangle of line `line`. One past the last line is a line below it, where the caret goes
+/// after a final hard line break when layout hasn't placed it.
+fn line_rect(geometry: &FieldTextGeometry, line: usize) -> Option<Rect> {
+    if let Some(rect) = geometry.lines.get(line) {
+        return Some(*rect);
+    }
+    let last = geometry.lines.last().filter(|_| line == geometry.lines.len())?;
+    let left = geometry.lines.first().map_or(last.x0, |first| first.x0);
+    Some(Rect::new(left, last.y1, left, last.y1 + last.height()))
 }
 
 /// A selection from assistive technology, in positions in a field's text runs, as UTF-16 offsets
@@ -179,7 +290,7 @@ mod tests {
     #[test]
     fn lines_words_and_the_caret() {
         let field = NodeId(7);
-        let (runs, selection) = field_text_runs(field, "Hello, wide world\nbye\n", true, Some((7, 7)));
+        let (runs, selection) = field_text_runs(field, "Hello, wide world\nbye\n", true, Some((7, 7)), None);
         assert_eq!(
             summary(&runs),
             vec![
@@ -192,7 +303,7 @@ mod tests {
         assert_eq!(selection, Some(TextSelection { anchor: caret, focus: caret }));
 
         // The caret after the last line break is on the empty last line.
-        let (_, selection) = field_text_runs(field, "a\n", true, Some((2, 2)));
+        let (_, selection) = field_text_runs(field, "a\n", true, Some((2, 2)), None);
         assert_eq!(selection.unwrap().focus, TextPosition { node: text_run_id(field, 1), character_index: 0 });
     }
 
@@ -201,7 +312,7 @@ mod tests {
         let field = NodeId(3);
         // "é" as e + combining accent is one character; "😀" is two UTF-16 units.
         let text = "e\u{301}😀x";
-        let (runs, selection) = field_text_runs(field, text, false, Some((1, 3)));
+        let (runs, selection) = field_text_runs(field, text, false, Some((1, 3)), None);
         assert_eq!(runs[0].node.character_lengths(), &[3, 4, 1]);
         let selection = selection.unwrap();
         // Scalar offset 1 is inside "é": the position moves to the next character.
@@ -210,14 +321,103 @@ mod tests {
         assert_eq!((utf16.anchor.character_index, utf16.focus.character_index), (2, 4));
 
         let long = "a".repeat(600);
-        let (runs, selection) = field_text_runs(field, &long, false, Some((600, 600)));
+        let (runs, selection) = field_text_runs(field, &long, false, Some((600, 600)), None);
         assert_eq!(runs.iter().map(|run| run.node.character_lengths().len()).collect::<Vec<_>>(), vec![255, 255, 90]);
         assert_eq!(runs[1].node.previous_on_line(), Some(runs[0].id));
         assert_eq!(runs[0].node.next_on_line(), Some(runs[1].id));
         assert_eq!(selection.unwrap().focus, TextPosition { node: runs[2].id, character_index: 90 });
 
-        let (runs, selection) = field_text_runs(field, "", false, Some((0, 0)));
+        let (runs, selection) = field_text_runs(field, "", false, Some((0, 0)), None);
         assert_eq!(summary(&runs), vec![(String::new(), 0, vec![], false)]);
         assert_eq!(selection.unwrap().anchor, TextPosition { node: runs[0].id, character_index: 0 });
+    }
+
+    /// Geometry for `text` laid out in a monospace font, 10 px per character and 20 px per line,
+    /// from (100, 50), with `wraps[i]` the scalar offset where line i+1 starts. Hard line breaks
+    /// have no glyph.
+    fn monospace(text: &str, wraps: &[usize]) -> FieldTextGeometry {
+        let mut lines = Vec::new();
+        let mut characters = Vec::new();
+        let (mut line, mut column) = (0, 0);
+        let new_line = |lines: &mut Vec<Rect>, line: usize| {
+            while lines.len() <= line {
+                let y = 50.0 + 20.0 * lines.len() as f64;
+                lines.push(Rect::new(100.0, y, 100.0, y + 20.0));
+            }
+        };
+        new_line(&mut lines, 0);
+        for (offset, character) in text.chars().enumerate() {
+            if wraps.contains(&offset) {
+                (line, column) = (line + 1, 0);
+                new_line(&mut lines, line);
+            }
+            if character == '\n' {
+                characters.push(None);
+                (line, column) = (line + 1, 0);
+                new_line(&mut lines, line);
+                continue;
+            }
+            let x = 100.0 + 10.0 * column as f64;
+            characters.push(Some(CharacterGeometry { line, x, width: 10.0 }));
+            lines[line].x1 = x + 10.0;
+            column += 1;
+        }
+        FieldTextGeometry { lines, characters }
+    }
+
+    #[test]
+    fn character_positions() {
+        let field = NodeId(5);
+        let text = "Hi there";
+        let geometry = monospace(text, &[]);
+        let (runs, _) = field_text_runs(field, text, false, None, Some(&geometry));
+        assert_eq!(runs.len(), 1);
+        let node = &runs[0].node;
+        assert_eq!(node.bounds(), Some(Rect::new(100.0, 50.0, 180.0, 70.0)));
+        assert_eq!(node.text_direction(), Some(TextDirection::LeftToRight));
+        assert_eq!(node.character_positions().unwrap(), &[0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0]);
+        assert_eq!(node.character_widths().unwrap(), &[10.0; 8]);
+
+        // An emoji (two scalar values as one character) spans both of its glyphs.
+        let text = "a👍🏽b";
+        let geometry = monospace(text, &[]);
+        let (runs, _) = field_text_runs(field, text, false, None, Some(&geometry));
+        assert_eq!(runs[0].node.character_positions().unwrap(), &[0.0, 10.0, 30.0]);
+        assert_eq!(runs[0].node.character_widths().unwrap(), &[10.0, 20.0, 10.0]);
+    }
+
+    #[test]
+    fn soft_wrapped_and_hard_lines() {
+        let field = NodeId(9);
+        // "one two " wraps before "three"; then a hard break and an empty last line.
+        let text = "one two three\n";
+        let geometry = monospace(text, &[8]);
+        let (runs, selection) = field_text_runs(field, text, true, Some((10, 10)), Some(&geometry));
+        assert_eq!(
+            summary(&runs),
+            vec![
+                ("one two ".to_owned(), 8, vec![0, 4], false),
+                ("three\n".to_owned(), 6, vec![0], false),
+                (String::new(), 0, vec![], false),
+            ]
+        );
+        assert_eq!(runs[0].node.bounds(), Some(Rect::new(100.0, 50.0, 180.0, 70.0)));
+        // The line break sits at the end of its line, with no width.
+        assert_eq!(runs[1].node.bounds(), Some(Rect::new(100.0, 70.0, 150.0, 90.0)));
+        assert_eq!(runs[1].node.character_positions().unwrap(), &[0.0, 10.0, 20.0, 30.0, 40.0, 50.0]);
+        assert_eq!(runs[1].node.character_widths().unwrap(), &[10.0, 10.0, 10.0, 10.0, 10.0, 0.0]);
+        // The empty last line is below, where layout put no glyph.
+        assert_eq!(runs[2].node.bounds(), Some(Rect::new(100.0, 90.0, 100.0, 110.0)));
+        // Offset 10 ("r" of "three") is on the second line.
+        let caret = TextPosition { node: runs[1].id, character_index: 2 };
+        assert_eq!(selection, Some(TextSelection { anchor: caret, focus: caret }));
+        // Selections still map to UTF-16 offsets across soft-wrapped runs.
+        let utf16 = selection_in_utf16(field, text, &runs, selection.unwrap()).unwrap();
+        assert_eq!(utf16.anchor.character_index, 10);
+
+        // Without geometry the same text is one line until its hard break.
+        let (runs, _) = field_text_runs(field, text, true, None, None);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].node.bounds(), None);
     }
 }

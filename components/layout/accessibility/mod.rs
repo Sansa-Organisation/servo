@@ -12,6 +12,7 @@ use crate::layout_impl::LayoutThread;
 
 mod accessibility_node;
 mod accessibility_tree;
+mod text_geometry;
 mod text_runs;
 
 pub use accessibility_tree::AccessibilityTree;

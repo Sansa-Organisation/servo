@@ -26,7 +26,8 @@ use web_atoms::{LocalName, local_name, ns};
 use webrender_api::units::LayoutVector2D;
 
 use super::accessibility_tree::{AccessibilityTree, AccessibilityUpdate, TreeChange};
-use super::text_runs::{FieldTextRun, field_text_runs, selection_in_utf16};
+use super::text_geometry::field_text_geometry;
+use super::text_runs::{FieldTextGeometry, FieldTextRun, field_text_runs, selection_in_utf16};
 use crate::ArcRefCell;
 use crate::accessibility::AccessibilityContext;
 use crate::cell::WeakRefCell;
@@ -111,6 +112,11 @@ pub(super) struct AccessibilityNode {
     /// A text field's text as text runs, for moving through it by character, word and line. They
     /// aren't nodes of this tree: they are sent with the field, after its other children.
     text_runs: Vec<FieldTextRun>,
+    /// A text field's text, whether it is multiline, and its selection (from the DOM), which its
+    /// text runs are made from.
+    field_text: Option<(String, bool, Option<(usize, usize)>)>,
+    /// Where a text field's characters are laid out (from layout), for its text runs.
+    text_geometry: Option<FieldTextGeometry>,
 }
 
 impl AccessibilityNode {
@@ -131,6 +137,8 @@ impl AccessibilityNode {
             labelled_by_reference: false,
             aria_hidden: false,
             text_runs: Vec::new(),
+            field_text: None,
+            text_geometry: None,
         }
     }
 
@@ -453,7 +461,51 @@ impl AccessibilityNode {
             Some(bounds) => self.set_bounds(bounds),
             None => self.clear_bounds(),
         }
+
+        // A text field's characters, for its text runs' positions and soft-wrapped lines.
+        let character_count = self.field_text.as_ref().map(|(text, ..)| text.chars().count());
+        let geometry = character_count
+            .and_then(|count| field_text_geometry(dom_node, context, count));
+        if geometry != self.text_geometry {
+            self.text_geometry = geometry;
+            if self.refresh_text_runs() {
+                self.dirty_state |= DirtyState::Updated;
+            }
+        }
         local_damage
+    }
+
+    /// Remake a text field's text runs and its text selection from its text and geometry. Returns
+    /// whether its runs changed (a change to its selection marks the AccessKit node itself).
+    fn refresh_text_runs(&mut self) -> bool {
+        let (text_runs, text_selection) = match &self.field_text {
+            Some((text, multiline, selection)) => {
+                // Geometry from before the text changed is no use; the next layout brings new.
+                let geometry = self
+                    .text_geometry
+                    .as_ref()
+                    .filter(|geometry| geometry.characters.len() == text.chars().count());
+                field_text_runs(self.id, text, *multiline, *selection, geometry)
+            },
+            None => (Vec::new(), None),
+        };
+        match text_selection {
+            Some(selection) => {
+                if self.accesskit_node.text_selection() != Some(&selection) {
+                    self.accesskit_node.set_text_selection(selection);
+                    self.dirty_state |= DirtyState::Updated;
+                }
+            },
+            None => {
+                if self.accesskit_node.text_selection().is_some() {
+                    self.accesskit_node.clear_text_selection();
+                    self.dirty_state |= DirtyState::Updated;
+                }
+            },
+        }
+        let changed = text_runs != self.text_runs;
+        self.text_runs = text_runs;
+        changed
     }
 
     /// Update this node's properties based on changes already made to the accessibility tree.
@@ -627,21 +679,10 @@ impl AccessibilityNode {
             None => {},
         }
         // Its text as text runs, and where the caret or selection is (while it has focus).
-        let (text_runs, text_selection) = match value.as_deref().filter(|_| is_text_field) {
-            Some(text) => field_text_runs(
-                self.id,
-                text,
-                role == Role::MultilineTextInput,
-                element.accessibility_text_selection(),
-            ),
-            None => (Vec::new(), None),
-        };
-        match text_selection {
-            Some(selection) => self.accesskit_node.set_text_selection(selection),
-            None => self.accesskit_node.clear_text_selection(),
-        }
-        let text_runs_changed = text_runs != self.text_runs;
-        self.text_runs = text_runs;
+        self.field_text = value.filter(|_| is_text_field).map(|text| {
+            (text, role == Role::MultilineTextInput, element.accessibility_text_selection())
+        });
+        let text_runs_changed = self.refresh_text_runs();
         match attr(&local_name!("placeholder")).filter(|_| is_text_field || role == Role::PasswordInput) {
             Some(placeholder) => self.accesskit_node.set_placeholder(placeholder),
             None => self.accesskit_node.clear_placeholder(),
@@ -813,12 +854,22 @@ impl AccessibilityNode {
         node
     }
 
-    /// A text field's text runs, to send with it. They take the field's bounds.
+    /// A text field's text runs, to send with it. Without the field's geometry they take its
+    /// bounds. A scrolled text area scrolls them, as it does its children.
     pub(super) fn text_run_nodes(&self) -> impl Iterator<Item = (NodeId, accesskit::Node)> + '_ {
-        self.text_runs.iter().map(|run| {
+        let transform = self
+            .scroll_offset
+            .map(scroll_offset_to_affine)
+            .filter(|transform| *transform != Affine::IDENTITY);
+        self.text_runs.iter().map(move |run| {
             let mut node = run.node.clone();
-            if let Some(bounds) = self.bounds() {
+            if node.bounds().is_none() &&
+                let Some(bounds) = self.bounds()
+            {
                 node.set_bounds(bounds);
+            }
+            if let Some(transform) = transform {
+                node.set_transform(transform);
             }
             (run.id, node)
         })
@@ -887,6 +938,11 @@ impl AccessibilityNode {
         offset: LayoutVector2D,
         update: &mut AccessibilityUpdate,
     ) {
+        // A text field's text runs scroll with it: send them again.
+        if !self.text_runs.is_empty() && self.scroll_offset != Some(offset) {
+            self.dirty_state |= DirtyState::Updated;
+            update.add(self);
+        }
         self.scroll_offset = Some(offset);
         let transform = scroll_offset_to_affine(offset);
         for child in self.children() {
