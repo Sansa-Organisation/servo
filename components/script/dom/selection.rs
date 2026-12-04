@@ -1662,6 +1662,19 @@ impl<'no_gc> FlatTreeSelection<'no_gc> {
             std::mem::swap(&mut start_offset, &mut end_offset);
         }
 
+        // A caret (a collapsed selection) is only shown in an editing host that has focus:
+        // anywhere else it would paint nothing, and an editing host shows it only while focused.
+        if ordering == Ordering::Equal &&
+            let Some(host) = start_container.editing_host_of()
+        {
+            let document = host.owner_doc();
+            let focused = document.focus_handler();
+            let focused = focused.focused_area();
+            if focused.element().is_none_or(|element| element.upcast::<Node>() != &*host) {
+                return None;
+            }
+        }
+
         Some(FlatTreeSelection {
             no_gc,
             start: FlatTreeBoundary {

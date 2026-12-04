@@ -27,6 +27,7 @@ use servo_base::generic_channel::GenericCallback;
 
 use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::event::{EventBubbles, EventCancelable};
+use crate::dom::execcommand::contenteditable::caret::move_caret_in_editing_host;
 use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionRange};
@@ -387,6 +388,11 @@ impl Document {
         cx: &mut JSContext,
         editing_action: &EditingAction,
     ) -> bool {
+        // Moving the caret or extending the selection with the keyboard, in an editing host.
+        if let EditingAction::MoveCursor(direction, motion, modify) = editing_action {
+            return move_caret_in_editing_host(cx, self, *direction, *motion, *modify);
+        }
+
         if !servo_config::pref!(dom_exec_command_enabled) {
             return false;
         }
@@ -394,8 +400,8 @@ impl Document {
         // This function does not do any checks for whether or not we are actually inside an
         // editing host, since those checks are performed by exec_command_for_command_id either way.
         let (command, argument) = match editing_action {
+            EditingAction::MoveCursor(..) => unreachable!("Handled above."),
             // TODO: composition should be supported once editing hosts have selection support
-            EditingAction::MoveCursor(..) |
             EditingAction::StartComposition |
             EditingAction::EndComposition(..) => return false,
             EditingAction::SelectAll | EditingAction::Clipboard(_) => {
@@ -738,6 +744,15 @@ impl EditingContext {
                 let Some(selection) = document.GetSelection(cx) else {
                     return;
                 };
+                // In an editing host, select all of its contents (and nothing outside it).
+                if let Some(host) = self
+                    .event_target()
+                    .downcast::<Node>()
+                    .and_then(Node::editing_host_of)
+                {
+                    let _ = selection.SelectAllChildren(cx, &host);
+                    return;
+                }
                 if let Some(node) = document
                     .GetBody()
                     .map(DomRoot::upcast::<Node>)
@@ -969,6 +984,56 @@ pub(crate) fn editing_action_from_keyboard_event(
                 Some(EditingAction::MoveCursor(
                     EditingDirection::Forward,
                     EditingMotion::LineStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
+        // The start or end of the text: Cmd+Up and Cmd+Down on macOS, Ctrl+Home and Ctrl+End
+        // elsewhere.
+        .optional_shortcut(
+            cfg!(target_os = "macos"),
+            Modifiers::META,
+            Key::Named(NamedKey::ArrowUp),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Backward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
+        .optional_shortcut(
+            cfg!(target_os = "macos"),
+            Modifiers::META,
+            Key::Named(NamedKey::ArrowDown),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Forward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
+        .optional_shortcut(
+            !cfg!(target_os = "macos"),
+            Modifiers::CONTROL,
+            Key::Named(NamedKey::Home),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Backward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
+        .optional_shortcut(
+            !cfg!(target_os = "macos"),
+            Modifiers::CONTROL,
+            Key::Named(NamedKey::End),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Forward,
+                    EditingMotion::DocumentStartOrEnd,
                     update_selection,
                 ))
             },

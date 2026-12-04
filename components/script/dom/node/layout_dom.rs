@@ -18,6 +18,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_base::text::{RangeAny, Utf16CodeUnits, Utf32CodeUnits};
 use servo_url::ServoUrl;
+use web_atoms::{local_name, ns};
 use style::dom::OpaqueNode;
 use style::selector_parser::PseudoElement;
 
@@ -294,9 +295,28 @@ impl<'dom> LayoutDom<'dom, Node> {
     }
 
     pub(crate) fn text_node_paints_caret(&self) -> bool {
-        // TODO: Add support for `contenteditable`.
         self.parent_node_ref()
-            .is_some_and(|parent| parent.is_text_container_of_single_line_input())
+            .is_some_and(|parent| parent.is_text_container_of_single_line_input()) ||
+            self.is_editable_for_layout()
+    }
+
+    /// Whether this node is inside an editing host (`contenteditable`), read from attributes as
+    /// layout may: the nearest ancestor element with a `contenteditable` attribute decides.
+    fn is_editable_for_layout(&self) -> bool {
+        let mut current = self.parent_node_ref();
+        while let Some(node) = current {
+            if let Some(element) = node.downcast::<Element>() &&
+                let Some(value) = element.get_attr_val_for_layout(&ns!(), &local_name!("contenteditable"))
+            {
+                match value.to_ascii_lowercase().as_str() {
+                    "" | "true" | "plaintext-only" => return true,
+                    "false" => return false,
+                    _ => {},
+                }
+            }
+            current = node.parent_node_ref();
+        }
+        false
     }
 
     pub(crate) fn text_node_needs_caret_placeholder(&self) -> bool {

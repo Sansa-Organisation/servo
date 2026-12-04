@@ -259,6 +259,11 @@ impl DocumentFocusHandler {
         }
 
         *self.focused_area.borrow_mut() = new_focusable_area;
+
+        // A caret is shown only in the editing host that has focus.
+        if let Some(selection) = self.window.Document().selection() {
+            selection.set_visible_selection_dirty();
+        }
     }
 
     /// Get the last sequence number sent to the constellation.
