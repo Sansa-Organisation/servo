@@ -16,6 +16,7 @@ use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::dom::{MutDom, UnrootedDom};
 use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
+use servo_base::text::Utf16CodeUnits;
 use smallvec::SmallVec;
 use style_traits::CSSPixel;
 
@@ -376,8 +377,6 @@ impl Range {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
     fn client_rects(&self, cx: &mut JSContext) -> Vec<Rect<Au, CSSPixel>> {
-        // FIXME: For text nodes that are only partially selected, this should return the client
-        // rect of the selected part, not the whole text node.
         let start = self.start_container();
         let end = self.end_container();
         // > The getClientRects() method, when invoked, must return an empty DOMRectList
@@ -386,35 +385,57 @@ impl Range {
             return vec![];
         }
 
-        // Per the spec, only Text nodes contribute rects when the range is collapsed
-        // (including when the boundary points are identical).
+        // > For each Text node selected or partially selected by the range (including when the
+        // > boundary-points are identical), include scaled DOMRect object (for the part that is
+        // > selected, not the whole line box).
         if self.collapsed() {
-            if start.is::<CharacterData>() {
-                return start.border_boxes(cx);
-            } else {
-                return vec![];
-            }
+            return text_rects(cx, &start, self.start_offset(), self.start_offset());
         }
 
+        // The start container, the nodes after it up to the end container, and that.
         let document = start.owner_doc();
-        let nodes: Vec<DomRoot<Node>> = {
+        let nodes: Vec<DomRoot<Node>> = if start == end {
+            vec![start.clone()]
+        } else {
             let unrooted_end = end.as_unrooted(cx.no_gc());
-            start
-                .following_nodes_unrooted(
-                    cx.no_gc(),
-                    document.upcast::<Node>(),
-                    ShadowIncluding::No,
+            iter::once(start.clone())
+                .chain(
+                    start
+                        .following_nodes_unrooted(
+                            cx.no_gc(),
+                            document.upcast::<Node>(),
+                            ShadowIncluding::No,
+                        )
+                        .take_while(|node| *node != *end)
+                        .chain(iter::once(unrooted_end))
+                        .map(|node| node.as_rooted()),
                 )
-                .take_while(|node| *node != *end)
-                .chain(iter::once(unrooted_end))
-                .map(|node| node.as_rooted())
                 .collect()
         };
 
-        nodes
-            .iter()
-            .flat_map(move |node| node.border_boxes(cx))
-            .collect()
+        let mut rects = Vec::new();
+        for node in nodes {
+            if node.is::<Text>() {
+                let length = node.len();
+                let from = if node == start { self.start_offset() } else { 0 };
+                let to = if node == end { self.end_offset() } else { length };
+                if from < to {
+                    rects.extend(text_rects(cx, &node, from, to));
+                }
+                continue;
+            }
+            // > For each element selected by the range, whose parent is not selected by the
+            // > range, include the border areas returned by invoking getClientRects() on the
+            // > element.
+            if node.is::<Element>() &&
+                self.contains(cx.no_gc(), &node) &&
+                node.GetParentNode()
+                    .is_none_or(|parent| !self.contains(cx.no_gc(), &parent))
+            {
+                rects.extend(node.border_boxes(cx));
+            }
+        }
+        rects
     }
 
     /// <https://dom.spec.whatwg.org/#concept-range-bp-set>
@@ -1707,4 +1728,20 @@ impl Document {
             }
         });
     }
+}
+
+/// The rectangles of the UTF-16 offsets `start..end` of `node` if it is a text node (empty
+/// otherwise); `start == end` gives the caret's rectangle there.
+fn text_rects(cx: &mut JSContext, node: &Node, start: u32, end: u32) -> Vec<Rect<Au, CSSPixel>> {
+    if !node.is::<Text>() {
+        return vec![];
+    }
+    let data = node.downcast::<CharacterData>().map(CharacterData::Data).unwrap_or_default();
+    let data = data.str();
+    let start = Utf16CodeUnits(start).to_utf32_code_units_in(&data);
+    let end = Utf16CodeUnits(end).to_utf32_code_units_in(&data);
+    node.owner_window()
+        .text_rects_query(cx, node, start, end)
+        .into_iter()
+        .collect()
 }

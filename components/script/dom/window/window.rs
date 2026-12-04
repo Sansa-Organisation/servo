@@ -3162,6 +3162,21 @@ impl Window {
             .query_box_areas(node.to_trusted_node_address(), area)
     }
 
+    /// The rectangles of the characters `start..end` of the text node `node` (see
+    /// `Layout::query_text_rects`); an empty range gives the caret's rectangle at `start`.
+    pub(crate) fn text_rects_query(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        start: Utf32CodeUnits,
+        end: Utf32CodeUnits,
+    ) -> CSSPixelRectVec {
+        self.layout_reflow(cx, QueryMsg::BoxAreas);
+        self.layout
+            .borrow()
+            .query_text_rects(node.to_trusted_node_address(), start, end)
+    }
+
     pub(crate) fn client_rect_query(&self, node: &Node) -> Rect<i32, CSSPixel> {
         self.layout_reflow_deprecated(QueryMsg::ClientRectQuery);
         self.layout

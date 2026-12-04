@@ -54,6 +54,15 @@ pub struct InnerDOMLayoutData {
 }
 
 impl InnerDOMLayoutData {
+    /// The shared data of this text node's text run (its text fragments carry the same `Arc`),
+    /// if it is a text node that generated one.
+    pub(crate) fn text_run_data(&self) -> Option<std::sync::Arc<crate::flow::inline::text_run::SharedTextRunData>> {
+        match &*self.self_box.borrow() {
+            Some(LayoutBox::Text(text_run)) => Some(std::sync::Arc::clone(&text_run.borrow().run_data)),
+            _ => None,
+        }
+    }
+
     fn pseudo_layout_data(
         &self,
         pseudo_element: PseudoElement,

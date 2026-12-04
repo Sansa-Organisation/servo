@@ -56,7 +56,7 @@ use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to
 use crate::dom::NodeExt;
 use crate::flow::inline::text_transform::TextTransformationIterator;
 use crate::fragment_tree::{
-    BoxFragment, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo,
+    BoxFragment, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo, TextFragment,
 };
 use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalRect, PhysicalSides};
 use crate::layout_impl::LayoutThread;
@@ -1398,6 +1398,127 @@ fn rendered_text_collection_steps(
         },
     };
     items
+}
+
+/// The rectangles of the characters `start..end` (Unicode scalar values of the DOM text) of the
+/// text node `node`, in the coordinates of [`process_box_areas_request`]: one per text fragment the
+/// range touches, each as tall as its fragment. An empty range gives a zero-width rectangle where
+/// a caret at `start` is painted: in the fragment that contains `start`, or that ends there when no
+/// fragment contains it (the end of the text). Horizontal, left-to-right text only, as selections
+/// and carets are painted.
+#[expect(unsafe_code)]
+pub(crate) fn process_text_rects_request(
+    layout_thread: &LayoutThread,
+    stacking_context_tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+    start: Utf32CodeUnits,
+    end: Utf32CodeUnits,
+) -> CSSPixelRectVec {
+    let Some(run_data) = node.inner_layout_data().and_then(|data| data.text_run_data()) else {
+        return Default::default();
+    };
+    // Text fragments are children of their parent element's fragments (the inline boxes it was
+    // split into, or the block containing its lines).
+    let Some(parent) = (unsafe { node.dangerous_flat_tree_parent() }) else {
+        return Default::default();
+    };
+    let fragments = parent.fragments_for_pseudo(None);
+    let Some(transform) =
+        root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, &fragments)
+    else {
+        return Default::default();
+    };
+
+    let mut texts: Vec<(Arc<TextFragment>, PhysicalRect<Au>)> = Vec::new();
+    for fragment in &fragments {
+        let Some(box_fragment) = fragment.retrieve_box_fragment() else {
+            continue;
+        };
+        let content = box_fragment.cumulative_content_box_rect(layout_thread.into());
+        let parent_origin = content.origin - box_fragment.content_rect().origin.to_vector();
+        Fragment::Box(Arc::clone(&box_fragment)).find(
+            &PhysicalRect::new(parent_origin, Size2D::zero()),
+            0,
+            &mut |fragment, _, containing| {
+                if let Fragment::Text(text) = fragment &&
+                    Arc::ptr_eq(&text.run_data, &run_data) &&
+                    !texts.iter().any(|(seen, _)| Arc::ptr_eq(seen, text))
+                {
+                    let rect = text.base.rect().translate(containing.origin.to_vector());
+                    texts.push((Arc::clone(text), rect));
+                }
+                None::<()>
+            },
+        );
+    }
+
+    let range = run_data.map_dom_range_to_transformed_range((start..end.max(start)).into());
+    let collapsed = range.start >= range.end;
+    // For an empty range, the fragment holding the caret: one containing it, else one ending there.
+    let caret_fragment = collapsed.then(|| {
+        texts
+            .iter()
+            .position(|(text, _)| {
+                let characters = &text.character_range_in_dom_node;
+                characters.start <= range.start && range.start < characters.end
+            })
+            .or_else(|| {
+                texts.iter().position(|(text, _)| {
+                    let characters = &text.character_range_in_dom_node;
+                    characters.start <= range.start && range.start <= characters.end
+                })
+            })
+    });
+
+    let mut rects = CSSPixelRectVec::default();
+    for (index, (text, rect)) in texts.iter().enumerate() {
+        let characters = &text.character_range_in_dom_node;
+        let (from, to) = if collapsed {
+            if caret_fragment != Some(Some(index)) {
+                continue;
+            }
+            (range.start, range.start)
+        } else {
+            let from = range.start.max(characters.start);
+            let to = range.end.min(characters.end);
+            if from >= to {
+                continue;
+            }
+            (from, to)
+        };
+        // Where a character offset is: each glyph's advance, shared by the characters it covers,
+        // as carets and selections are painted.
+        let x_at = |offset: Utf32CodeUnits| -> Au {
+            let mut index = characters.start;
+            let mut x = rect.min_x();
+            for glyph_store in text.glyphs.iter() {
+                for glyph in glyph_store.glyphs() {
+                    let count = glyph.character_count();
+                    let mut advance = glyph.advance();
+                    if glyph.char_is_word_separator() {
+                        advance += text.justification_adjustment;
+                    }
+                    if index + count > offset {
+                        let covered = (offset.0 - index.0) as i32;
+                        return x + advance.scale_by(covered as f32 / count.0.max(1) as f32);
+                    }
+                    index = index + count;
+                    x += advance;
+                }
+            }
+            x
+        };
+        let x0 = if text.is_empty_for_text_cursor { rect.min_x() } else { x_at(from) };
+        let x1 = if from == to { x0 } else { x_at(to) };
+        let rect = Rect::new(
+            Point2D::new(x0, rect.min_y()),
+            Size2D::new(x1 - x0, rect.height()),
+        );
+        if let Some(rect) = transform_au_rectangle(rect, transform) {
+            rects.push(rect);
+        }
+    }
+    rects
 }
 
 pub fn find_character_offset_in_fragment_descendants(

@@ -441,6 +441,16 @@ pub trait Layout {
         (OpaqueNode, Utf32CodeUnitsOrNodeOffset),
     )>;
     fn hit_test(&self, flags: HitTestFlags, point: LayoutPoint) -> HitTestResult;
+    /// The rectangles, in the coordinates `query_box_areas` uses, of the characters `start..end`
+    /// (Unicode scalar values) of the text node `node`: one per line it spans, each as tall as
+    /// its text fragment. An empty range gives a zero-width rectangle where a caret at `start`
+    /// would be. Empty when `node` isn't a rendered text node.
+    fn query_text_rects(
+        &self,
+        node: TrustedNodeAddress,
+        start: Utf32CodeUnits,
+        end: Utf32CodeUnits,
+    ) -> CSSPixelRectVec;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
     fn stylist_mut(&mut self) -> &mut Stylist;
 
