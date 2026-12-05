@@ -204,8 +204,9 @@ impl ScrollingBox {
                 .map(DomRoot::upcast::<Element>)
                 .or_else(|| document.GetDocumentElement()),
         };
+        // The scrolling box query that found this box has just laid out, so don't reflow again.
         element
-            .and_then(|element| element.style())
+            .and_then(|element| element.style_without_reflow())
             .map_or(WritingMode::empty(), |style| style.writing_mode)
     }
 
