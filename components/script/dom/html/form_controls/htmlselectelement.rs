@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::default::Default;
 use std::iter;
 
@@ -49,6 +50,9 @@ use crate::dom::html::htmlformelement::{FormControl, FormDatum, FormDatumValue, 
 use crate::dom::html::htmloptgroupelement::HTMLOptGroupElement;
 use crate::dom::html::htmloptionelement::HTMLOptionElement;
 use crate::dom::html::htmlhrelement::HTMLHRElement;
+use crate::dom::html::htmlslotelement::HTMLSlotElement;
+use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::HTMLSlotElement_Binding::HTMLSlotElementMethods;
+use crate::dom::bindings::codegen::UnionTypes::ElementOrText;
 use crate::dom::html::htmloptionscollection::HTMLOptionsCollection;
 use crate::dom::node::{ChildrenMutation, Node, NodeTraits,  UnbindContext};
 use crate::dom::nodelist::NodeList;
@@ -82,6 +86,28 @@ const CHEVRON_CONTAINER_STYLE: &str = "
     vertical-align: middle;
     opacity: 0.8;
 ";
+
+/// A list box's scrolling list of its options, `display_size` rows high. Its options are the select's
+/// own `<option>`, `<optgroup>` and `<hr>` children, slotted, so they are laid out (and hit tested)
+/// as themselves and pages can style them; the UA style sheet gives them their rows (one row is
+/// `LIST_BOX_ROW_HEIGHT`).
+const LIST_BOX_ROW_HEIGHT: &str = "(1.2em + 2px)";
+
+/// A list box's own look, from inside its shadow tree: a page's styles for the select still win,
+/// but this replaces the pop-up button's look from the user agent and user style sheets.
+const LIST_BOX_HOST_STYLE: &str = ":host {
+    display: inline-block;
+    background: Field;
+    color: FieldText;
+    border: 1px solid light-dark(rgb(0 0 0 / 0.2), rgb(255 255 255 / 0.2));
+    border-radius: 4px;
+    box-shadow: none;
+    padding: 0;
+    min-height: 0;
+    height: auto;
+    line-height: normal;
+    vertical-align: text-bottom;
+}";
 
 #[derive(JSTraceable, MallocSizeOf)]
 struct OptionsFilter;
@@ -128,6 +154,22 @@ pub(crate) struct HTMLSelectElement {
     labels_node_list: MutNullableDom<NodeList>,
     validity_state: MutNullableDom<ValidityState>,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
+    /// Whether the shadow tree shows a list box, how many rows, and whether it is `multiple`
+    /// (`None`: not set up yet). Layout reads it for accessibility.
+    list_box_shown: Cell<Option<(bool, u32, bool)>>,
+    /// In a list box: the option the keyboard is on (an index into the list of options), and
+    /// where a range selection (Shift) starts.
+    list_box_active: Cell<Option<usize>>,
+    list_box_anchor: Cell<Option<usize>>,
+    /// Which options were selected after the user last chose in the list box: when a script
+    /// changes that, the active option and the anchor are forgotten.
+    list_box_chosen: DomRefCell<Vec<bool>>,
+    /// Whether a press on one of the list box's options started a drag that selects as it goes.
+    list_box_dragging: Cell<bool>,
+    /// Typing selects the option whose label starts with what was typed in the last second.
+    list_box_typed: DomRefCell<String>,
+    #[ignore_malloc_size_of = "std::time::Instant"]
+    list_box_typed_at: Cell<Option<std::time::Instant>>,
     /// What the closed select shows (the chosen option's label, or "N selected"), for
     /// accessibility: VoiceOver reads it as the pop-up button's value.
     displayed_text_for_accessibility: DomRefCell<String>,
@@ -138,6 +180,13 @@ pub(crate) struct HTMLSelectElement {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct ShadowTree {
     selected_option: Dom<Text>,
+    /// The pop-up button, shown unless the select is a list box.
+    select_box: Dom<Element>,
+    /// The list box's scrolling list and the slot its options are shown in.
+    list_box: Dom<Element>,
+    options_slot: Dom<HTMLSlotElement>,
+    /// The list box's look (empty for a pop-up button).
+    style: Dom<Element>,
 }
 
 impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
@@ -175,11 +224,34 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
             .AppendChild(cx, chevron_container.upcast::<Node>())
             .unwrap();
 
+        let list_box = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
+        list_box.set_string_attribute(cx, &local_name!("style"), "display: none".into());
+        shadow_root
+            .upcast::<Node>()
+            .AppendChild(cx, list_box.upcast::<Node>())
+            .unwrap();
+        let options_slot = self.create_element_in_ua_shadowroot(cx, local_name!("slot"));
+        let options_slot = DomRoot::downcast::<HTMLSlotElement>(options_slot).unwrap();
+        list_box
+            .upcast::<Node>()
+            .AppendChild(cx, options_slot.upcast::<Node>())
+            .unwrap();
+
+        let style = self.create_element_in_ua_shadowroot(cx, local_name!("style"));
+        shadow_root
+            .upcast::<Node>()
+            .AppendChild(cx, style.upcast::<Node>())
+            .unwrap();
+
         let _ = self
             .shadow_tree
             .safe_borrow_mut(cx.no_gc())
             .insert(ShadowTree {
                 selected_option: text.as_traced(),
+                select_box: select_box.as_traced(),
+                list_box: list_box.as_traced(),
+                options_slot: options_slot.as_traced(),
+                style: style.as_traced(),
             });
     }
 
@@ -207,6 +279,13 @@ impl HTMLSelectElement {
             labels_node_list: Default::default(),
             validity_state: Default::default(),
             shadow_tree: Default::default(),
+            list_box_shown: Default::default(),
+            list_box_active: Default::default(),
+            list_box_anchor: Default::default(),
+            list_box_chosen: Default::default(),
+            list_box_dragging: Default::default(),
+            list_box_typed: Default::default(),
+            list_box_typed_at: Default::default(),
             displayed_text_for_accessibility: Default::default(),
         }
     }
@@ -388,7 +467,7 @@ impl HTMLSelectElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-select-size>
-    fn display_size(&self) -> u32 {
+    pub(crate) fn display_size(&self) -> u32 {
         if self.Size() == 0 {
             if self.Multiple() { 4 } else { 1 }
         } else {
@@ -396,7 +475,72 @@ impl HTMLSelectElement {
         }
     }
 
+    /// Whether the select is drawn as a list box (`multiple`, or a display size above 1) rather
+    /// than a pop-up button.
+    /// <https://html.spec.whatwg.org/multipage/#the-select-element-2>
+    pub(crate) fn is_list_box(&self) -> bool {
+        self.Multiple() || self.display_size() > 1
+    }
+
+    /// Show the pop-up button or the list box, whichever the select is, and give a list box its
+    /// options.
+    fn update_list_box(&self, cx: &mut JSContext) {
+        let list_box = self.is_list_box();
+        let rows = self.display_size().max(1);
+        let shown = (list_box, rows, self.Multiple());
+        let shadow_tree = self.shadow_tree(cx);
+        if self.list_box_shown.get() != Some(shown) {
+            let select_box_style = if list_box {
+                format!("{SELECT_BOX_STYLE} display: none;")
+            } else {
+                SELECT_BOX_STYLE.to_owned()
+            };
+            let list_box_style = if list_box {
+                format!("display: block; overflow-y: auto; height: calc({rows} * {LIST_BOX_ROW_HEIGHT});")
+            } else {
+                "display: none;".to_owned()
+            };
+            let select_box = DomRoot::from_ref(&*shadow_tree.select_box);
+            let list = DomRoot::from_ref(&*shadow_tree.list_box);
+            let style = DomRoot::from_ref(&*shadow_tree.style);
+            drop(shadow_tree);
+            select_box.set_string_attribute(cx, &local_name!("style"), select_box_style.into());
+            list.set_string_attribute(cx, &local_name!("style"), list_box_style.into());
+            style
+                .upcast::<Node>()
+                .set_text_content_for_element(cx, Some(if list_box { LIST_BOX_HOST_STYLE } else { "" }.into()));
+            self.list_box_shown.set(Some(shown));
+            // It is a list box of options, or a pop-up button, for assistive technology.
+            for node in self.upcast::<Node>().traverse_preorder(ShadowIncluding::No) {
+                if node.is::<Element>() {
+                    node.add_pending_accessibility_damage(cx.no_gc(), layout_api::AccessibilityDamage::Node);
+                }
+            }
+        } else {
+            drop(shadow_tree);
+        }
+
+        // Its options (and option groups and separators) are shown in the slot.
+        let slottables: Vec<ElementOrText> = if list_box {
+            self.upcast::<Node>()
+                .children()
+                .filter_map(DomRoot::downcast::<Element>)
+                .filter(|element| {
+                    element.is::<HTMLOptionElement>() ||
+                        element.is::<HTMLOptGroupElement>() ||
+                        element.is::<HTMLHRElement>()
+                })
+                .map(ElementOrText::Element)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let slot = DomRoot::from_ref(&*self.shadow_tree(cx).options_slot);
+        slot.Assign(cx, slottables);
+    }
+
     pub(crate) fn update_shadow_tree(&self, cx: &mut JSContext) {
+        self.update_list_box(cx);
         let shadow_tree = self.shadow_tree(cx);
 
         let selected_options = self.selected_options(cx.no_gc());
@@ -537,6 +681,284 @@ impl HTMLSelectElement {
         }
     }
 
+    /// In a list box: select the options for which `selected` is true (never a disabled one), as
+    /// the user did. Fires `input` and `change` when that changes anything.
+    fn select_in_list_box(&self, cx: &mut JSContext, selected: impl Fn(usize) -> bool) {
+        let mut changed = false;
+        let options: Vec<DomRoot<HTMLOptionElement>> = self
+            .list_of_options(cx.no_gc())
+            .map(|option| option.as_rooted())
+            .collect();
+        let mut chosen = Vec::with_capacity(options.len());
+        for (index, option) in options.iter().enumerate() {
+            let should_be_selected = selected(index) && !option.upcast::<Element>().disabled_state();
+            chosen.push(should_be_selected);
+            if option.Selected() != should_be_selected {
+                option.set_selectedness(cx.no_gc(), should_be_selected);
+                option.set_dirtiness(true);
+                option
+                    .upcast::<Node>()
+                    .add_pending_accessibility_damage(cx.no_gc(), layout_api::AccessibilityDamage::Node);
+                changed = true;
+            }
+        }
+        *self.list_box_chosen.borrow_mut() = chosen;
+        if changed {
+            self.update_shadow_tree(cx);
+            self.send_update_notifications();
+        }
+    }
+
+    /// Forget the active option and the anchor if the selection changed since the user last
+    /// chose (a script set it), so the keyboard starts again from what is selected.
+    fn forget_list_box_position_if_changed(&self, no_gc: &NoGC) {
+        let selected: Vec<bool> = self.list_of_options(no_gc).map(|option| option.Selected()).collect();
+        if *self.list_box_chosen.borrow() != selected {
+            self.list_box_active.set(None);
+            self.list_box_anchor.set(None);
+        }
+    }
+
+    /// The list box's options and whether each can be chosen.
+    fn list_box_options(&self, no_gc: &NoGC) -> Vec<bool> {
+        self.list_of_options(no_gc)
+            .map(|option| !option.upcast::<Element>().disabled_state())
+            .collect()
+    }
+
+    /// Where the keyboard is in the list box: the active option, else the first selected one.
+    fn list_box_current(&self, no_gc: &NoGC) -> Option<usize> {
+        self.forget_list_box_position_if_changed(no_gc);
+        self.list_box_active
+            .get()
+            .filter(|&index| index < self.list_of_options(no_gc).count())
+            .or_else(|| self.list_of_options(no_gc).position(|option| option.Selected()))
+    }
+
+    /// Make `index` the active option and scroll it into view.
+    fn set_list_box_active(&self, cx: &mut JSContext, index: usize) {
+        use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
+        use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
+
+        use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
+
+        self.list_box_active.set(Some(index));
+        let Some(option) = self
+            .list_of_options(cx.no_gc())
+            .nth(index)
+            .map(|option| option.as_rooted())
+        else {
+            return;
+        };
+        let nearest = ScrollAxisState {
+            position: ScrollLogicalPosition::Nearest,
+            requirement: ScrollRequirement::IfNotVisible,
+        };
+        option.upcast::<Element>().scroll_into_view_with_options(
+            cx,
+            ScrollBehavior::Instant,
+            nearest,
+            nearest,
+            None,
+            None,
+        );
+    }
+
+    /// A press on `option` in a list box: it alone is selected; with Shift (in a multiple list
+    /// box) the options from the anchor to it; with Cmd (Ctrl elsewhere) it is toggled. A drag
+    /// from there selects as it goes.
+    pub(crate) fn press_option_in_list_box(
+        &self,
+        cx: &mut JSContext,
+        option: &HTMLOptionElement,
+        extend: bool,
+        toggle: bool,
+    ) {
+        if self.upcast::<Element>().disabled_state() || option.upcast::<Element>().disabled_state() {
+            return;
+        }
+        let Some(index) = self.list_of_options(cx.no_gc()).position(|candidate| **candidate == *option) else {
+            return;
+        };
+        self.list_box_dragging.set(true);
+        self.choose_in_list_box(cx, index, extend, toggle);
+    }
+
+    /// A drag that started on one of the list box's options moved over `option`.
+    pub(crate) fn drag_over_option_in_list_box(&self, cx: &mut JSContext, option: &HTMLOptionElement) {
+        if !self.list_box_dragging.get() || option.upcast::<Element>().disabled_state() {
+            return;
+        }
+        let Some(index) = self.list_of_options(cx.no_gc()).position(|candidate| **candidate == *option) else {
+            return;
+        };
+        if self.list_box_active.get() != Some(index) {
+            self.choose_in_list_box(cx, index, true, false);
+        }
+    }
+
+    /// The drag selecting in a list box ended (the button was released).
+    pub(crate) fn end_list_box_drag(&self) {
+        self.list_box_dragging.set(false);
+    }
+
+    /// Choose the option at `index`: alone, extending the range from the anchor to it, or
+    /// toggling it (the last two only in a multiple list box).
+    fn choose_in_list_box(&self, cx: &mut JSContext, index: usize, extend: bool, toggle: bool) {
+        self.forget_list_box_position_if_changed(cx.no_gc());
+        if self.Multiple() && toggle {
+            let selected: Vec<bool> = self.list_of_options(cx.no_gc()).map(|option| option.Selected()).collect();
+            self.list_box_anchor.set(Some(index));
+            self.set_list_box_active(cx, index);
+            self.select_in_list_box(cx, |i| if i == index { !selected[i] } else { selected[i] });
+        } else if self.Multiple() && extend {
+            let anchor = self.list_box_anchor.get().unwrap_or(index);
+            let (first, last) = (anchor.min(index), anchor.max(index));
+            self.list_box_anchor.set(Some(anchor));
+            self.set_list_box_active(cx, index);
+            self.select_in_list_box(cx, |i| (first..=last).contains(&i));
+        } else {
+            self.list_box_anchor.set(Some(index));
+            self.set_list_box_active(cx, index);
+            self.select_in_list_box(cx, |i| i == index);
+        }
+    }
+
+    /// Assistive technology pressed `option` (VoiceOver selecting it): in a multiple list box it
+    /// is toggled, otherwise it alone is selected.
+    pub(crate) fn press_option_for_accessibility(&self, cx: &mut JSContext, option: &HTMLOptionElement) {
+        if self.upcast::<Element>().disabled_state() || option.upcast::<Element>().disabled_state() {
+            return;
+        }
+        let Some(index) = self.list_of_options(cx.no_gc()).position(|candidate| **candidate == *option) else {
+            return;
+        };
+        self.choose_in_list_box(cx, index, false, self.Multiple());
+    }
+
+    /// The keyboard in a focused list box: the arrow keys, Home, End, Page Up and Page Down move
+    /// the selection (Shift extends it in a multiple list box), Space toggles the active option
+    /// of a multiple list box, Cmd+A (Ctrl+A elsewhere) selects all of its options, and typing
+    /// selects the option whose label starts with what was typed. Returns whether it handled the
+    /// key.
+    fn handle_list_box_key(&self, cx: &mut JSContext, key: &keyboard_types::Key, modifiers: keyboard_types::Modifiers) -> bool {
+        use keyboard_types::{Key, Modifiers, NamedKey};
+
+        if !self.is_list_box() || self.upcast::<Element>().disabled_state() {
+            return false;
+        }
+        let enabled = self.list_box_options(cx.no_gc());
+        if enabled.is_empty() {
+            return false;
+        }
+        let command = if cfg!(target_os = "macos") { Modifiers::META } else { Modifiers::CONTROL };
+        let shift = modifiers.contains(Modifiers::SHIFT);
+        let current = self.list_box_current(cx.no_gc());
+        let first = enabled.iter().position(|&e| e);
+        let last = enabled.iter().rposition(|&e| e);
+        let after = |from: usize, step: usize| {
+            let mut found = None;
+            for (index, &e) in enabled.iter().enumerate().skip(from + 1) {
+                if e {
+                    found = Some(index);
+                    if index >= from + step {
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        let before = |from: usize, step: usize| {
+            let mut found = None;
+            for index in (0..from).rev() {
+                if enabled[index] {
+                    found = Some(index);
+                    if index + step <= from {
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        let page = self.display_size().max(2) as usize - 1;
+        let target = match key {
+            Key::Named(NamedKey::ArrowDown) => current.map_or(first, |c| after(c, 1).or(Some(c))),
+            Key::Named(NamedKey::ArrowUp) => current.map_or(first, |c| before(c, 1).or(Some(c))),
+            Key::Named(NamedKey::Home) => first,
+            Key::Named(NamedKey::End) => last,
+            Key::Named(NamedKey::PageDown) => current.map_or(first, |c| after(c, page).or(Some(c))),
+            Key::Named(NamedKey::PageUp) => current.map_or(first, |c| before(c, page).or(Some(c))),
+            Key::Character(c) if c == " " && !modifiers.intersects(command | Modifiers::ALT) => {
+                if self.Multiple() &&
+                    let Some(current) = current.filter(|&c| enabled[c])
+                {
+                    self.choose_in_list_box(cx, current, false, true);
+                }
+                return true;
+            },
+            Key::Character(c) if self.Multiple() && c.eq_ignore_ascii_case("a") && modifiers.contains(command) => {
+                self.select_in_list_box(cx, |_| true);
+                return true;
+            },
+            Key::Character(c) if !modifiers.intersects(command | Modifiers::CONTROL | Modifiers::ALT) => {
+                return self.type_ahead_in_list_box(cx, c, current);
+            },
+            _ => return false,
+        };
+        if let Some(target) = target {
+            self.choose_in_list_box(cx, target, shift, false);
+        }
+        true
+    }
+
+    /// Typing in a list box selects the next option whose label starts with what was typed in
+    /// the last second (or with the same letter repeated, the next option starting with it).
+    fn type_ahead_in_list_box(&self, cx: &mut JSContext, typed: &str, current: Option<usize>) -> bool {
+        let now = std::time::Instant::now();
+        let recent = self
+            .list_box_typed_at
+            .get()
+            .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(1));
+        self.list_box_typed_at.set(Some(now));
+        let mut prefix = self.list_box_typed.borrow_mut();
+        if !recent {
+            prefix.clear();
+        }
+        prefix.push_str(&typed.to_lowercase());
+        // The same letter again cycles through the options starting with it.
+        let mut letters = prefix.chars();
+        let repeated = letters.next().is_some_and(|first| letters.all(|c| c == first));
+        let search: String = if repeated { prefix.chars().take(1).collect() } else { prefix.clone() };
+        drop(prefix);
+
+        let labels: Vec<(String, bool)> = self
+            .list_of_options(cx.no_gc())
+            .map(|option| {
+                (
+                    option.displayed_label().str().trim().to_lowercase(),
+                    !option.upcast::<Element>().disabled_state(),
+                )
+            })
+            .collect();
+        let count = labels.len();
+        if count == 0 {
+            return false;
+        }
+        // Start at the current option when adding to a search, after it when starting one.
+        let start = match current {
+            Some(current) if repeated || search.chars().count() == 1 => current + 1,
+            Some(current) => current,
+            None => 0,
+        };
+        let found = (0..count)
+            .map(|offset| (start + offset) % count)
+            .find(|&index| labels[index].1 && labels[index].0.starts_with(&search));
+        if let Some(found) = found {
+            self.choose_in_list_box(cx, found, false, false);
+        }
+        true
+    }
+
     fn multiple_attribute_mutated(&self, cx: &mut JSContext, mutation: AttributeMutation) {
         if mutation.is_removal() {
             let mut first_enabled: Option<DomRoot<HTMLOptionElement>> = None;
@@ -598,7 +1020,7 @@ impl HTMLSelectElement {
 
     fn may_have_embedder_control(&self) -> bool {
         let el = self.upcast::<Element>();
-        !el.disabled_state()
+        !el.disabled_state() && !self.is_list_box()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#select-enabled-selectedcontent>
@@ -675,6 +1097,14 @@ impl<'dom> LayoutDom<'dom, HTMLSelectElement> {
     pub(crate) fn displayed_text_for_accessibility(self) -> String {
         #[expect(unsafe_code)]
         unsafe { self.unsafe_get().displayed_text_for_accessibility.borrow_for_layout().clone() }
+    }
+
+    /// For accessibility: whether the select is shown as a list box (`Some`), and if so whether
+    /// it is `multiple`.
+    pub(crate) fn list_box_for_accessibility(self) -> Option<bool> {
+        #[expect(unsafe_code)]
+        let shown = unsafe { self.unsafe_get().list_box_shown.get() };
+        shown.filter(|(list_box, ..)| *list_box).map(|(.., multiple)| multiple)
     }
 }
 
@@ -922,6 +1352,10 @@ impl VirtualMethods for HTMLSelectElement {
         match *attr.local_name() {
             local_name!("multiple") => {
                 self.multiple_attribute_mutated(cx, mutation);
+                self.update_shadow_tree(cx);
+            },
+            local_name!("size") => {
+                self.update_shadow_tree(cx);
             },
             local_name!("required") => {
                 self.validity_state(cx)
@@ -970,6 +1404,18 @@ impl VirtualMethods for HTMLSelectElement {
 
     fn handle_event(&self, cx: &mut js::context::JSContext, event: &Event) {
         self.super_type().unwrap().handle_event(cx, event);
+        if event.is::<FocusEvent>() && *event.type_() == *"blur" {
+            self.end_list_box_drag();
+        }
+        // A focused list box moves its selection with the keyboard (before the activation
+        // behavior of Space, and the page scrolling with the arrow keys).
+        if let Some(keyboard) = event.downcast::<crate::dom::event::keyboardevent::KeyboardEvent>() &&
+            *event.type_() == *"keydown" &&
+            event.IsTrusted() &&
+            self.handle_list_box_key(cx, &keyboard.key(), keyboard.modifiers())
+        {
+            event.mark_as_handled();
+        }
         if let Some(event) = event.downcast::<FocusEvent>() &&
             *event.upcast::<Event>().type_() != *"blur"
         {
@@ -1051,7 +1497,7 @@ impl Activatable for HTMLSelectElement {
         event: &Event,
         _target: &EventTarget,
     ) {
-        if !event.IsTrusted() {
+        if !event.IsTrusted() || self.is_list_box() {
             return;
         }
 

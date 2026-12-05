@@ -523,6 +523,39 @@ impl VirtualMethods for HTMLOptionElement {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
     }
 
+    /// In a list box, pressing an option chooses it (Shift extends, Cmd or Ctrl toggles), and
+    /// dragging over the options with the button down chooses as it goes.
+    fn handle_event(&self, cx: &mut JSContext, event: &crate::dom::event::Event) {
+        use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+        use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
+
+        if let Some(super_type) = self.super_type() {
+            super_type.handle_event(cx, event);
+        }
+        let Some(mouse) = event.downcast::<crate::dom::types::MouseEvent>() else {
+            return;
+        };
+        if !event.IsTrusted() {
+            return;
+        }
+        let Some(select) = self.nearest_ancestor_select().filter(|select| select.is_list_box()) else {
+            return;
+        };
+        let event_type = event.type_();
+        if *event_type == *"mousedown" && mouse.Button() == 0 {
+            let toggle = if cfg!(target_os = "macos") { mouse.MetaKey() } else { mouse.CtrlKey() };
+            select.press_option_in_list_box(cx, self, mouse.ShiftKey(), toggle);
+        } else if *event_type == *"mousemove" {
+            if mouse.Buttons() & 1 != 0 {
+                select.drag_over_option_in_list_box(cx, self);
+            } else {
+                select.end_list_box_drag();
+            }
+        } else if *event_type == *"mouseup" {
+            select.end_list_box_drag();
+        }
+    }
+
     fn attribute_mutated(
         &self,
         cx: &mut js::context::JSContext,

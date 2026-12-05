@@ -727,7 +727,8 @@ impl AccessibilityNode {
             role,
             Role::CheckBox | Role::RadioButton | Role::Switch | Role::TextInput | Role::MultilineTextInput |
                 Role::SearchInput | Role::PasswordInput | Role::EmailInput | Role::UrlInput |
-                Role::PhoneNumberInput | Role::NumberInput | Role::SpinButton | Role::Slider | Role::ComboBox
+                Role::PhoneNumberInput | Role::NumberInput | Role::SpinButton | Role::Slider | Role::ComboBox |
+                Role::ListBox
         );
         if !self.labelled_by_reference {
             let mut labels = Vec::new();
@@ -833,6 +834,15 @@ impl AccessibilityNode {
             self.accesskit_node.set_disabled();
         } else {
             self.accesskit_node.clear_disabled();
+        }
+        // A list box that can select several options says so (`aria-multiselectable` for ARIA).
+        let multiselectable = aria_bool("aria-multiselectable")
+            .or_else(|| (role == Role::ListBox).then(|| element.accessibility_select_list_box() == Some(true)))
+            .unwrap_or(false);
+        if multiselectable {
+            self.accesskit_node.set_multiselectable();
+        } else {
+            self.accesskit_node.clear_multiselectable();
         }
         match aria_bool("aria-expanded") {
             Some(expanded) => self.accesskit_node.set_expanded(expanded),
@@ -1286,9 +1296,9 @@ fn html_control_role(dom_element: &ServoLayoutElement<'_>) -> Option<Role> {
     Some(match local_name {
         local_name!("button") => Role::Button,
         local_name!("textarea") => Role::MultilineTextInput,
-        // Every `<select>` is drawn as a pop-up button showing its choice ("2 selected" for a
-        // multiple one) and opens a menu, so it is one for assistive technology too. (List boxes
-        // drawn as lists would be `ListBox`es of `ListBoxOption`s.)
+        // A `<select>` is a pop-up button showing its choice that opens a menu, or a list box
+        // (`multiple`, or `size` above 1) drawn as a list of its options.
+        local_name!("select") if dom_element.accessibility_select_list_box().is_some() => Role::ListBox,
         local_name!("select") => Role::ComboBox,
         local_name!("option") => Role::ListBoxOption,
         local_name!("img") => Role::Image,

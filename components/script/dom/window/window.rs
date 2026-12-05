@@ -4041,8 +4041,21 @@ impl Window {
                 // isn't trusted, so it wouldn't).
                 Action::Click if target.is::<HTMLSelectElement>() => {
                     let select = target.downcast::<HTMLSelectElement>().unwrap();
-                    if !select.upcast::<Element>().disabled_state() {
+                    if !select.upcast::<Element>().disabled_state() && !select.is_list_box() {
                         select.show_menu(cx);
+                    }
+                },
+                // Pressing (or selecting) an option of a list box chooses it, as clicking does.
+                Action::Click if target
+                    .downcast::<crate::dom::html::form_controls::htmloptionelement::HTMLOptionElement>()
+                    .and_then(|option| option.nearest_ancestor_select())
+                    .is_some_and(|select| select.is_list_box()) =>
+                {
+                    let option = target
+                        .downcast::<crate::dom::html::form_controls::htmloptionelement::HTMLOptionElement>()
+                        .unwrap();
+                    if let Some(select) = option.nearest_ancestor_select() {
+                        select.press_option_for_accessibility(cx, option);
                     }
                 },
                 Action::Click => {

@@ -157,6 +157,14 @@ impl<'dom> ServoLayoutElement<'dom> {
         Some((start, end.max(start)))
     }
 
+    /// Accessibility: whether a `<select>` is a list box (`Some`), and if so whether several of its
+    /// options can be selected.
+    pub fn accessibility_select_list_box(&self) -> Option<bool> {
+        self.element
+            .downcast::<crate::dom::html::form_controls::htmlselectelement::HTMLSelectElement>()?
+            .list_box_for_accessibility()
+    }
+
     /// Accessibility: what a `<select>` shows when closed (its value for VoiceOver).
     pub fn accessibility_select_value(&self) -> Option<String> {
         self.element

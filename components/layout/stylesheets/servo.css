@@ -191,6 +191,44 @@ input[type="file"]::file-selector-button {
   margin-inline-end: 0.25em;
 }
 
+/* List boxes (`<select multiple>`, `<select size>` above 1): the select's shadow tree shows its
+   options as rows, each `1.2em + 2px` high (the list box is that many rows high). A pop-up button
+   shows none of them, so these only matter in a list box. */
+select option,
+select optgroup::before {
+  display: block;
+  padding: 1px 6px;
+  line-height: 1.2em;
+  min-block-size: 1.2em;
+  white-space: nowrap;
+}
+
+select optgroup {
+  display: block;
+}
+
+select optgroup::before {
+  content: attr(label);
+  font-weight: bold;
+}
+
+select optgroup > option {
+  padding-inline-start: 18px;
+}
+
+select option:checked {
+  background: light-dark(#d4d4d4, #4c4c4c);
+}
+
+select:focus option:checked {
+  background: Highlight;
+  color: HighlightText;
+}
+
+select option:disabled {
+  color: GrayText;
+}
+
 input[type="file"] {
   cursor: default;
   display: inline-block;
