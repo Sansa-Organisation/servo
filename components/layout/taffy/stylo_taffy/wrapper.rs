@@ -4,6 +4,7 @@
 
 use std::ops::Deref;
 
+use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::values::CustomIdent;
 use style::values::computed::{BorderSideWidth, GridTemplateAreas, LengthPercentage};
@@ -14,6 +15,7 @@ use style::{Atom, OwnedSlice};
 
 use super::{as_clamped_i16, convert, stylo};
 use crate::fragment_tree::FragmentFlags;
+use crate::geom::{LogicalSides, PhysicalSides};
 use crate::style_ext::ComputedValuesExt;
 
 /// A wrapper struct for anything that Deref's to a [`ComputedValues`], which
@@ -21,6 +23,12 @@ use crate::style_ext::ComputedValuesExt;
 pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     pub style: T,
     pub fragment_flags: FragmentFlags,
+    /// Kroma patch: the writing mode of a vertical grid container whose layout this style is
+    /// part of (its own, or its item's). Taffy lays grids out with x as the container's inline
+    /// axis and y as its block axis, from their start edges, so sizes and sides are given to it
+    /// in the container's logical axes (and its direction as left to right; Servo maps the
+    /// results back, see `TaffyContainer::layout`).
+    pub vertical_axes: Option<WritingMode>,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
@@ -28,6 +36,51 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
         Self {
             style,
             fragment_flags,
+            vertical_axes: None,
+        }
+    }
+
+    /// Kroma patch: this style as part of the layout of a grid container in `container_mode`.
+    pub fn in_axes_of(mut self, container_mode: WritingMode) -> Self {
+        self.vertical_axes = container_mode.is_vertical().then_some(container_mode);
+        self
+    }
+
+    /// Kroma patch: physical sides as Taffy's: left and right are the inline start and end, top
+    /// and bottom the block start and end, in a vertical container's axes.
+    fn sides<V: Clone>(&self, left: V, right: V, top: V, bottom: V) -> taffy::Rect<V> {
+        match self.vertical_axes {
+            None => taffy::Rect {
+                left,
+                right,
+                top,
+                bottom,
+            },
+            Some(mode) => {
+                let sides = LogicalSides::from_physical(
+                    &PhysicalSides::new(top, right, bottom, left),
+                    mode,
+                );
+                taffy::Rect {
+                    left: sides.inline_start,
+                    right: sides.inline_end,
+                    top: sides.block_start,
+                    bottom: sides.block_end,
+                }
+            },
+        }
+    }
+
+    /// Kroma patch: a physical width and height as Taffy's: its width is the inline size, its
+    /// height the block size, in a vertical container's axes.
+    fn size_in_axes<V>(&self, width: V, height: V) -> taffy::Size<V> {
+        if self.vertical_axes.is_some() {
+            taffy::Size {
+                width: height,
+                height: width,
+            }
+        } else {
+            taffy::Size { width, height }
         }
     }
 }
@@ -42,6 +95,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn direction(&self) -> taffy::Direction {
+        if self.vertical_axes.is_some() {
+            return taffy::Direction::Ltr;
+        }
         convert::direction(self.style.slow_clone_direction())
     }
 
@@ -68,9 +124,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn overflow(&self) -> taffy::Point<taffy::Overflow> {
         let box_styles = self.style.get_box();
+        let size = self.size_in_axes(
+            convert::overflow(box_styles.overflow_x),
+            convert::overflow(box_styles.overflow_y),
+        );
         taffy::Point {
-            x: convert::overflow(box_styles.overflow_x),
-            y: convert::overflow(box_styles.overflow_y),
+            x: size.width,
+            y: size.height,
         }
     }
 
@@ -98,66 +158,72 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn inset(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        taffy::Rect {
-            left: convert::inset(&position_styles.left),
-            right: convert::inset(&position_styles.right),
-            top: convert::inset(&position_styles.top),
-            bottom: convert::inset(&position_styles.bottom),
-        }
+        self.sides(
+            convert::inset(&position_styles.left),
+            convert::inset(&position_styles.right),
+            convert::inset(&position_styles.top),
+            convert::inset(&position_styles.bottom),
+        )
     }
 
     #[inline]
     fn size(&self) -> taffy::Size<taffy::Dimension> {
         let position_styles = self.style.get_position();
-        taffy::Size {
-            width: convert::dimension(&position_styles.width),
-            height: convert::dimension(&position_styles.height),
-        }
+        self.size_in_axes(
+            convert::dimension(&position_styles.width),
+            convert::dimension(&position_styles.height),
+        )
     }
 
     #[inline]
     fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        taffy::Size {
-            width: convert::min_size(&position_styles.min_width),
-            height: convert::min_size(&position_styles.min_height),
-        }
+        self.size_in_axes(
+            convert::min_size(&position_styles.min_width),
+            convert::min_size(&position_styles.min_height),
+        )
     }
 
     #[inline]
     fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        taffy::Size {
-            width: convert::max_size(&position_styles.max_width),
-            height: convert::max_size(&position_styles.max_height),
-        }
+        self.size_in_axes(
+            convert::max_size(&position_styles.max_width),
+            convert::max_size(&position_styles.max_height),
+        )
     }
 
     #[inline]
     fn aspect_ratio(&self) -> Option<f32> {
-        convert::aspect_ratio(self.style.get_position().aspect_ratio)
+        // Width over height; in a vertical container's axes, height over width.
+        let ratio = convert::aspect_ratio(self.style.get_position().aspect_ratio)?;
+        Some(if self.vertical_axes.is_some() {
+            1.0 / ratio
+        } else {
+            ratio
+        })
     }
 
     #[inline]
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
         let margin_styles = self.style.get_margin();
-        taffy::Rect {
-            left: convert::margin(&margin_styles.margin_left),
-            right: convert::margin(&margin_styles.margin_right),
-            top: convert::margin(&margin_styles.margin_top),
-            bottom: convert::margin(&margin_styles.margin_bottom),
-        }
+        self.sides(
+            convert::margin(&margin_styles.margin_left),
+            convert::margin(&margin_styles.margin_right),
+            convert::margin(&margin_styles.margin_top),
+            convert::margin(&margin_styles.margin_bottom),
+        )
     }
 
     #[inline]
     fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
         let padding_styles = self.style.get_padding();
-        taffy::Rect {
-            left: convert::length_percentage(&padding_styles.padding_left.0),
-            right: convert::length_percentage(&padding_styles.padding_right.0),
-            top: convert::length_percentage(&padding_styles.padding_top.0),
-            bottom: convert::length_percentage(&padding_styles.padding_bottom.0),
-        }
+        self.sides(
+            convert::length_percentage(&padding_styles.padding_left.0),
+            convert::length_percentage(&padding_styles.padding_right.0),
+            convert::length_percentage(&padding_styles.padding_top.0),
+            convert::length_percentage(&padding_styles.padding_bottom.0),
+        )
     }
 
     #[inline]
@@ -170,12 +236,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
                 width.0.to_f32_px()
             })
         };
-        taffy::Rect {
-            left: resolve(&border.border_left_width, border.border_left_style),
-            right: resolve(&border.border_right_width, border.border_right_style),
-            top: resolve(&border.border_top_width, border.border_top_style),
-            bottom: resolve(&border.border_bottom_width, border.border_bottom_style),
-        }
+        self.sides(
+            resolve(&border.border_left_width, border.border_left_style),
+            resolve(&border.border_right_width, border.border_right_style),
+            resolve(&border.border_top_width, border.border_top_style),
+            resolve(&border.border_bottom_width, border.border_bottom_style),
+        )
     }
 }
 

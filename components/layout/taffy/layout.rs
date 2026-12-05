@@ -25,7 +25,8 @@ use crate::fragment_tree::{
     BoxFragment, CollapsedBlockMargins, Fragment, FragmentFlags, SpecificLayoutInfo,
 };
 use crate::geom::{
-    LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize, PhysicalVec,
+    LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides,
+    PhysicalSize, PhysicalVec,
 };
 use crate::layout_box_base::IndependentFormattingContextLayoutResult;
 use crate::positioned::{AbsolutelyPositionedBox, PositioningContext, PositioningContextLength};
@@ -118,7 +119,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         Self: 'a;
 
     fn get_core_container_style(&self, _node_id: taffy::NodeId) -> Self::CoreContainerStyle<'_> {
-        TaffyStyloStyle::new(self.style, self.fragment_flags)
+        TaffyStyloStyle::new(self.style, self.fragment_flags).in_axes_of(self.style.writing_mode)
     }
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
@@ -449,7 +450,7 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         &self,
         _node_id: taffy::prelude::NodeId,
     ) -> Self::GridContainerStyle<'_> {
-        TaffyStyloStyle::new(self.style, self.fragment_flags)
+        TaffyStyloStyle::new(self.style, self.fragment_flags).in_axes_of(self.style.writing_mode)
     }
 
     fn get_grid_child_style(
@@ -460,7 +461,7 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         let child = (*self.source_child_nodes[id]).borrow();
         let fragment_flags = child.with_base(|base| base.base_fragment_info.flags);
         let stylo_style = AtomicRef::map(child, |c| &*c.style);
-        TaffyStyloStyle::new(stylo_style, fragment_flags)
+        TaffyStyloStyle::new(stylo_style, fragment_flags).in_axes_of(self.style.writing_mode)
     }
 
     fn set_detailed_grid_info(
@@ -626,7 +627,12 @@ impl TaffyContainer {
             _ => panic!("Servo is only configured to use Taffy for CSS Grid layout"),
         };
 
-        let writing_mode = containing_block.style.writing_mode;
+        // Kroma patch: the container's own padding and border, in its own writing mode. Taffy
+        // laid a vertical container out in its logical axes (see `TaffyStyloStyle::in_axes_of`):
+        // its x and y are the inline and block offsets, its rectangles' left and right the inline
+        // start and end, top and bottom the block start and end.
+        let writing_mode = container_style.writing_mode;
+        let vertical = writing_mode.is_vertical();
         let physical_padding = pbm.padding.to_physical(writing_mode);
         let physical_border = pbm.border.to_physical(writing_mode);
         let content_box_offset = PhysicalVec::new(
@@ -643,25 +649,50 @@ impl TaffyContainer {
             .map(|child| (**child).borrow_mut())
             .enumerate()
             .map(|(child_id, mut child)| {
-                fn rect_to_physical_sides<T>(rect: taffy::Rect<T>) -> PhysicalSides<T> {
-                    PhysicalSides::new(rect.top, rect.right, rect.bottom, rect.left)
-                }
+                let rect_to_physical_sides = |rect: taffy::Rect<Au>| -> PhysicalSides<Au> {
+                    if vertical {
+                        LogicalSides {
+                            inline_start: rect.left,
+                            inline_end: rect.right,
+                            block_start: rect.top,
+                            block_end: rect.bottom,
+                        }
+                        .to_physical(writing_mode)
+                    } else {
+                        PhysicalSides::new(rect.top, rect.right, rect.bottom, rect.left)
+                    }
+                };
 
-                fn size_and_pos_to_logical_rect<T: Default>(
-                    position: taffy::Point<T>,
-                    size: taffy::Size<T>,
-                ) -> PhysicalRect<T> {
-                    PhysicalRect::new(
-                        PhysicalPoint::new(position.x, position.y),
-                        PhysicalSize::new(size.width, size.height),
-                    )
-                }
+                let size_and_pos_to_logical_rect =
+                    |position: taffy::Point<Au>, size: taffy::Size<Au>| -> PhysicalRect<Au> {
+                        if vertical {
+                            LogicalRect {
+                                start_corner: LogicalVec2 {
+                                    inline: position.x,
+                                    block: position.y,
+                                },
+                                size: LogicalVec2 {
+                                    inline: size.width,
+                                    block: size.height,
+                                },
+                            }
+                            .as_physical(Some(content_box_size_override))
+                        } else {
+                            PhysicalRect::new(
+                                PhysicalPoint::new(position.x, position.y),
+                                PhysicalSize::new(size.width, size.height),
+                            )
+                        }
+                    };
 
                 let layout = &child.taffy_layout;
 
                 let padding = rect_to_physical_sides(layout.padding.map(Au::from_f32_px));
                 let border = rect_to_physical_sides(layout.border.map(Au::from_f32_px));
                 let margin = rect_to_physical_sides(layout.margin.map(Au::from_f32_px));
+                // Baselines are block offsets: from the block-start padding and border edge.
+                let block_start_padding_border =
+                    Au::from_f32_px(layout.padding.top + layout.border.top);
 
                 // Compute content box size and position.
                 //
@@ -714,10 +745,10 @@ impl TaffyContainer {
                         )
                         .with_baselines(Baselines {
                             first: child.taffy_baselines.first.map(|baseline| {
-                                Au::from_f32_px(baseline) - padding.top - border.top
+                                Au::from_f32_px(baseline) - block_start_padding_border
                             }),
                             last: child.taffy_baselines.last.map(|baseline| {
-                                Au::from_f32_px(baseline) - padding.top - border.top
+                                Au::from_f32_px(baseline) - block_start_padding_border
                             }),
                         });
 
@@ -755,6 +786,23 @@ impl TaffyContainer {
                         let static_position_rect = candidate
                             .map(|candidate| {
                                 let taffy::Point { x, y } = candidate.static_position;
+                                if vertical {
+                                    return LogicalRect {
+                                        start_corner: LogicalVec2 {
+                                            inline: Au::from_f32_px(x.area.start) -
+                                                pbm.padding.inline_start -
+                                                pbm.border.inline_start,
+                                            block: Au::from_f32_px(y.area.start) -
+                                                pbm.padding.block_start -
+                                                pbm.border.block_start,
+                                        },
+                                        size: LogicalVec2 {
+                                            inline: Au::from_f32_px(x.area.end - x.area.start),
+                                            block: Au::from_f32_px(y.area.end - y.area.start),
+                                        },
+                                    }
+                                    .as_physical(Some(content_box_size_override));
+                                }
                                 PhysicalRect::new(
                                     PhysicalPoint::new(
                                         Au::from_f32_px(x.area.start),

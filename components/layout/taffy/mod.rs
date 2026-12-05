@@ -23,7 +23,7 @@ use crate::dom::{LayoutBox, WeakLayoutBox};
 use crate::dom_traversal::{NodeAndStyleInfo, NonReplacedContents};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags};
-use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSize};
+use crate::geom::{LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::{AbsolutelyPositionedBox, PositioningContext};
 
@@ -209,6 +209,17 @@ impl SpecificTaffyGridInfo {
         // sufficient here.
         let item_style = TaffyStyloStyle::new(item_style, FragmentFlags::empty());
 
+        // Kroma patch: a vertical container was laid out in its logical axes (see
+        // `TaffyStyloStyle::in_axes_of`), so its grid areas are found in them too.
+        let writing_mode = containing_block_fragment.style().writing_mode;
+        if writing_mode.is_vertical() {
+            return self.resolve_grid_area_in_vertical_container(
+                containing_block_fragment,
+                &item_style,
+                writing_mode,
+            );
+        }
+
         // Convert direction to Taffy type
         let direction = if containing_block_fragment.style().writing_mode.is_bidi_ltr() {
             taffy::Direction::Ltr
@@ -250,6 +261,57 @@ impl SpecificTaffyGridInfo {
                 Au::from_f32_px(area.right - area.left),
                 Au::from_f32_px(area.bottom - area.top),
             ),
+        )
+    }
+
+    /// Kroma patch: [`Self::resolve_grid_area`] in a vertical container, whose grid runs its
+    /// columns along the inline axis (down or up the page) and its rows along the block axis
+    /// (leftward in `vertical-rl`).
+    fn resolve_grid_area_in_vertical_container(
+        &self,
+        containing_block_fragment: &BoxFragment,
+        item_style: &TaffyStyloStyle<&ComputedValues>,
+        writing_mode: style::logical_geometry::WritingMode,
+    ) -> PhysicalRect<Au> {
+        let border = LogicalSides::from_physical(&containing_block_fragment.border, writing_mode);
+        let padding = LogicalSides::from_physical(&containing_block_fragment.padding, writing_mode);
+        let padding_size = LogicalVec2::from_physical_size(
+            &containing_block_fragment.padding_rect().size,
+            writing_mode,
+        );
+        let padding_box = taffy::Rect {
+            left: border.inline_start.to_f32_px(),
+            right: (border.inline_start + padding_size.inline).to_f32_px(),
+            top: border.block_start.to_f32_px(),
+            bottom: (border.block_start + padding_size.block).to_f32_px(),
+        };
+        let area = self.info.resolve_absolute_grid_area(
+            item_style.grid_row(),
+            item_style.grid_column(),
+            taffy::Direction::Ltr,
+            padding_box,
+        );
+
+        // From the content box's inline-start and block-start edges, then physical.
+        let inline_start =
+            Au::from_f32_px(area.left) - (border.inline_start + padding.inline_start);
+        let block_start = Au::from_f32_px(area.top) - (border.block_start + padding.block_start);
+        let inline_size = Au::from_f32_px(area.right - area.left);
+        let block_size = Au::from_f32_px(area.bottom - area.top);
+        let content_size = containing_block_fragment.content_rect().size;
+        let x = if writing_mode.is_vertical_lr() {
+            block_start
+        } else {
+            content_size.width - block_start - block_size
+        };
+        let y = if writing_mode.is_inline_tb() {
+            inline_start
+        } else {
+            content_size.height - inline_start - inline_size
+        };
+        PhysicalRect::new(
+            PhysicalPoint::new(x, y),
+            PhysicalSize::new(block_size, inline_size),
         )
     }
 }
