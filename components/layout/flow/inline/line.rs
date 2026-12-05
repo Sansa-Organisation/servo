@@ -733,6 +733,7 @@ impl LineItemLayout<'_, '_> {
             },
         };
 
+        let is_rtl = text_item.info.font_info.bidi_level.is_rtl();
         let font_key = text_item.info.font_info.font.key(
             self.layout.layout_context.painter_id,
             &self.layout.layout_context.font_context,
@@ -776,6 +777,7 @@ impl LineItemLayout<'_, '_> {
                 character_range_in_dom_node: end..end,
                 is_empty_for_text_cursor: false,
                 visible_advance: None,
+                is_rtl,
             }));
             let rect = LogicalRect {
                 start_corner: LogicalVec2 {
@@ -804,6 +806,7 @@ impl LineItemLayout<'_, '_> {
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
                     visible_advance,
+                    is_rtl,
                 })),
                 content_rect,
             ));

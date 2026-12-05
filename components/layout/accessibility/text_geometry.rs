@@ -20,8 +20,7 @@ use crate::fragment_tree::{CumulativeContentRectCalculation, Fragment, TextFragm
 use crate::geom::PhysicalRect;
 
 /// The geometry of a text field whose text has `character_count` Unicode scalar values, from the
-/// text fragments inside its box. `None` if it has no text, isn't laid out, or isn't horizontal
-/// and left-to-right (the only direction its runs describe for now).
+/// text fragments inside its box. `None` if it has no text, isn't laid out, or isn't horizontal.
 ///
 /// When a field has text, its placeholder isn't rendered, so every text fragment inside the field
 /// is its value's.
@@ -37,9 +36,10 @@ pub(super) fn field_text_geometry(
         .with_fragments(|fragments| {
             let field = fragments.iter().find_map(Fragment::retrieve_box_fragment)?;
             let writing_mode = field.style().writing_mode;
-            if !writing_mode.is_horizontal() || !writing_mode.is_bidi_ltr() {
+            if !writing_mode.is_horizontal() {
                 return None;
             }
+            let rtl = !writing_mode.is_bidi_ltr();
 
             // Child fragments are positioned relative to their parent's content box (a positioning
             // fragment's own rectangle); start from where the field's parent content box is.
@@ -58,7 +58,7 @@ pub(super) fn field_text_geometry(
                     None::<()>
                 },
             );
-            Some(geometry_from_text_fragments(&texts, character_count))
+            Some(geometry_from_text_fragments(&texts, character_count, rtl))
         })
         .flatten()
 }
@@ -66,17 +66,18 @@ pub(super) fn field_text_geometry(
 fn geometry_from_text_fragments(
     texts: &[(Arc<TextFragment>, PhysicalRect<Au>)],
     character_count: usize,
+    rtl: bool,
 ) -> FieldTextGeometry {
     let Some((first, _)) = texts.first() else {
-        return FieldTextGeometry::default();
+        return FieldTextGeometry { rtl, ..Default::default() };
     };
     let run_data = &first.run_data;
 
     // Lines: fragments whose vertical middle falls within a line are on it (a fallback font can
     // make a fragment taller or shorter than its neighbours).
     let mut lines: Vec<Rect> = Vec::new();
-    // Per character of the transformed text: (line, x, width).
-    let mut transformed: Vec<Option<(usize, f64, f64)>> = Vec::new();
+    // Per character of the transformed text: (line, x, width, right to left).
+    let mut transformed: Vec<Option<(usize, f64, f64, bool)>> = Vec::new();
     for (text, rect) in texts {
         if !Arc::ptr_eq(&text.run_data, run_data) {
             continue;
@@ -91,7 +92,7 @@ fn geometry_from_text_fragments(
             if transformed.len() <= index {
                 transformed.resize(index + 1, None);
             }
-            transformed[index] = Some((line, x, width));
+            transformed[index] = Some((line, x, width, text.is_rtl));
         }
     }
 
@@ -105,11 +106,11 @@ fn geometry_from_text_fragments(
             if range.start >= range.end {
                 return None;
             }
-            let (line, x, width) = (*transformed.get(range.start.0 as usize)?)?;
-            Some(CharacterGeometry { line: rank[line], x, width })
+            let (line, x, width, rtl) = (*transformed.get(range.start.0 as usize)?)?;
+            Some(CharacterGeometry { line: rank[line], x, width, rtl })
         })
         .collect();
-    FieldTextGeometry { lines, characters }
+    FieldTextGeometry { lines, characters, rtl }
 }
 
 /// The line `rect` (a text fragment's) is on, adding one if it is on none yet: fragments whose
@@ -140,26 +141,21 @@ pub(super) fn top_to_bottom(lines: Vec<Rect>) -> (Vec<Rect>, Vec<usize>) {
     (order.into_iter().map(|line| lines[line]).collect(), rank)
 }
 
-/// Where each character of a text fragment starting at `x` is, as the caret is painted (each
-/// glyph's advance shared by the characters it covers): (its index in the run's transformed text,
-/// x, width).
+/// Where each character of a text fragment starting at `x` is, as the caret is painted (a
+/// ligature's advance shared by its characters, right-to-left text included): (its index in the
+/// run's transformed text, x, width).
 pub(super) fn character_boxes(text: &TextFragment, x: f64) -> Vec<(usize, f64, f64)> {
     let mut boxes = Vec::new();
-    let mut index = text.character_range_in_dom_node.start.0 as usize;
-    let mut x = x;
-    for glyph_store in text.glyphs.iter() {
-        for glyph in glyph_store.glyphs() {
-            let mut advance = glyph.advance();
-            if glyph.char_is_word_separator() {
-                advance += text.justification_adjustment;
-            }
-            let advance = advance.to_f64_px();
-            let count = (glyph.character_count().0 as usize).max(1);
-            let width = advance / count as f64;
-            boxes.extend((0..count).map(|offset| (index + offset, x + width * offset as f64, width)));
-            index += glyph.character_count().0 as usize;
-            x += advance;
-        }
+    for cluster in text.glyph_clusters() {
+        let start = cluster.characters.start.0 as usize;
+        let count = (cluster.characters.end.0 as usize).saturating_sub(start).max(1);
+        let left = x + cluster.x.to_f64_px();
+        let advance = cluster.advance.to_f64_px();
+        let width = advance / count as f64;
+        boxes.extend((0..count).map(|offset| {
+            let from_left = if text.is_rtl { count - 1 - offset } else { offset };
+            (start + offset, left + width * from_left as f64, width)
+        }));
     }
     boxes
 }

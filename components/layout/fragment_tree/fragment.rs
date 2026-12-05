@@ -111,6 +111,20 @@ pub(crate) struct TextFragment {
     /// start of the fragment are painted (`Some(Au(0))`: none). The ellipsis itself is a separate
     /// [`TextFragment`]. Layout, hit testing and selection still see the whole text.
     pub visible_advance: Option<Au>,
+    /// Whether this fragment's text is right-to-left (an odd bidi level). Its glyphs are then in
+    /// visual order, left to right, so its last character comes first.
+    pub is_rtl: bool,
+}
+
+/// One glyph cluster of a [`TextFragment`], left to right as painted.
+#[derive(Clone, Debug)]
+pub(crate) struct GlyphCluster {
+    /// The characters it is for, in the run's transformed text.
+    pub characters: Range<Utf32CodeUnits>,
+    /// Where it starts, from the fragment's left edge.
+    pub x: Au,
+    /// Its advance, justification included.
+    pub advance: Au,
 }
 
 #[derive(MallocSizeOf)]
@@ -455,6 +469,100 @@ impl TextFragment {
         ));
     }
 
+    /// This fragment's glyph clusters, left to right as painted, each with the characters it is
+    /// for (several when a glyph is a ligature). In right-to-left text the characters count down.
+    pub(crate) fn glyph_clusters(&self) -> Vec<GlyphCluster> {
+        let mut clusters: Vec<GlyphCluster> = Vec::new();
+        let mut slice_start = self.character_range_in_dom_node.start;
+        let mut x = Au::zero();
+        for slice in &self.glyphs {
+            let slice_end = slice_start + slice.character_count();
+            let mut index = if self.is_rtl { slice_end } else { slice_start };
+            for glyph in slice.glyphs() {
+                let mut advance = glyph.advance();
+                if glyph.char_is_word_separator() {
+                    advance += self.justification_adjustment;
+                }
+                let count = glyph.character_count();
+                // A glyph for no character of its own is another glyph of the character before.
+                if count == Utf32CodeUnits(0) &&
+                    let Some(previous) = clusters.last_mut()
+                {
+                    previous.advance += advance;
+                    x += advance;
+                    continue;
+                }
+                let characters = if self.is_rtl {
+                    let end = index;
+                    index = Utf32CodeUnits(index.0.saturating_sub(count.0)).max(slice_start);
+                    index..end
+                } else {
+                    let start = index;
+                    index += count;
+                    start..index
+                };
+                clusters.push(GlyphCluster { characters, x, advance });
+                x += advance;
+            }
+            slice_start = slice_end;
+        }
+        clusters
+    }
+
+    /// Where a caret before the character `character` (in the run's transformed text) is, from
+    /// the fragment's left edge: the start of the character (its right edge in right-to-left
+    /// text), or the fragment's end edge after its last character.
+    pub(crate) fn caret_x(&self, character: Utf32CodeUnits) -> Au {
+        let clusters = self.glyph_clusters();
+        for cluster in &clusters {
+            if cluster.characters.start <= character && character < cluster.characters.end {
+                // Inside a ligature: share its advance between its characters.
+                let count = (cluster.characters.end.0 - cluster.characters.start.0).max(1);
+                let into = cluster
+                    .advance
+                    .scale_by((character.0 - cluster.characters.start.0) as f32 / count as f32);
+                return if self.is_rtl {
+                    cluster.x + cluster.advance - into
+                } else {
+                    cluster.x + into
+                };
+            }
+        }
+        if self.is_rtl {
+            Au::zero()
+        } else {
+            clusters.last().map_or(Au::zero(), |last| last.x + last.advance)
+        }
+    }
+
+    /// The left and right edges, from the fragment's left edge, of the characters in `range` (in
+    /// the run's transformed text) that are in this fragment, if any are.
+    pub(crate) fn characters_x(&self, range: Range<Utf32CodeUnits>) -> Option<(Au, Au)> {
+        let mut edges: Option<(Au, Au)> = None;
+        for cluster in self.glyph_clusters() {
+            let start = cluster.characters.start.max(range.start);
+            let end = cluster.characters.end.min(range.end);
+            if start >= end {
+                continue;
+            }
+            // Part of a ligature: its share of the advance.
+            let count = (cluster.characters.end.0 - cluster.characters.start.0).max(1) as f32;
+            let share = |offset: Utf32CodeUnits| {
+                cluster.advance.scale_by((offset.0 - cluster.characters.start.0) as f32 / count)
+            };
+            let (left, right) = if self.is_rtl {
+                (cluster.x + cluster.advance - share(end), cluster.x + cluster.advance - share(start))
+            } else {
+                (cluster.x + share(start), cluster.x + share(end))
+            };
+            edges = Some(match edges {
+                Some((l, r)) => (l.min(left), r.max(right)),
+                None => (left, right),
+            });
+        }
+        edges
+    }
+
     /// Whether or not the given point is within the vertical boundaries of this
     /// [`TextFragment`].
     pub(crate) fn point_is_within_vertical_boundaries(
@@ -526,23 +634,25 @@ impl TextFragment {
             return None;
         }
 
-        let mut current_character = self.character_range_in_dom_node.start;
-        let mut current_offset = Au::zero();
-        for glyph_store in &self.glyphs {
-            for glyph in glyph_store.glyphs() {
-                let mut advance = glyph.advance();
-                if glyph.char_is_word_separator() {
-                    advance += self.justification_adjustment;
-                }
-                if current_offset + advance.scale_by(0.5) >= point_in_fragment.x {
-                    return Some(current_character);
-                }
-                current_offset += advance;
-                current_character += glyph.character_count();
+        // The half of a cluster the point is in: its left half is before its characters in
+        // left-to-right text and after them in right-to-left text.
+        for cluster in self.glyph_clusters() {
+            if cluster.x + cluster.advance.scale_by(0.5) >= point_in_fragment.x {
+                return Some(if self.is_rtl {
+                    cluster.characters.end
+                } else {
+                    cluster.characters.start
+                });
             }
         }
 
-        Some(current_character)
+        Some(if self.is_rtl {
+            self.character_range_in_dom_node.start
+        } else {
+            self.glyph_clusters()
+                .last()
+                .map_or(self.character_range_in_dom_node.start, |last| last.characters.end)
+        })
     }
 
     fn scrollable_overflow_for_parent(&self) -> PhysicalRect<Au> {

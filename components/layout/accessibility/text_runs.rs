@@ -13,7 +13,7 @@ use icu_segmenter::{GraphemeClusterSegmenter, WordSegmenter};
 const MAX_CHARACTERS_PER_RUN: usize = 255;
 
 /// Where a text field's characters are laid out, from its text fragments: in CSS pixels relative to
-/// the document origin, like the field's bounds. Only for horizontal, left-to-right fields.
+/// the document origin, like the field's bounds. Only for horizontal fields.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct FieldTextGeometry {
     /// The field's lines as laid out, top to bottom, soft-wrapped lines included.
@@ -21,6 +21,8 @@ pub(super) struct FieldTextGeometry {
     /// For each Unicode scalar value of the field's text, where it is (`None` if it has no glyph,
     /// like a hard line break).
     pub(super) characters: Vec<Option<CharacterGeometry>>,
+    /// Whether the field's base direction is right to left: its lines start at their right edge.
+    pub(super) rtl: bool,
 }
 
 /// Where one character of a field is laid out.
@@ -32,6 +34,8 @@ pub(super) struct CharacterGeometry {
     pub(super) x: f64,
     /// Its advance.
     pub(super) width: f64,
+    /// Whether it is in a right-to-left part of its line (bidi resolved).
+    pub(super) rtl: bool,
 }
 
 /// One line of a text field's text, or a piece of a long line.
@@ -61,8 +65,10 @@ fn is_line_break(character: &str) -> bool {
 /// it) as AccessKit positions.
 ///
 /// With the field's `geometry`, a soft-wrapped line also starts a new run, and each run gets its
-/// bounds and the position and width of each character, so assistive technology can frame a
-/// character or a word, and find the character at a point.
+/// bounds, its direction, and the position and width of each character, so assistive technology
+/// can frame a character or a word, and find the character at a point. A change of direction on a
+/// line (left-to-right words in right-to-left text) starts a new run on the same line, so the
+/// positions in a run go one way, from the run's start edge.
 pub(super) fn field_text_runs(
     field: NodeId,
     text: &str,
@@ -101,8 +107,10 @@ pub(super) fn field_text_runs(
     let mut run_start = 0;
     let mut lengths: Vec<u8> = Vec::new();
     let mut words: Vec<u8> = Vec::new();
-    // With geometry: the run's line, and where each of its characters starts and how wide it is.
+    // With geometry: the run's line and direction, and where each of its characters starts and
+    // how wide it is.
     let mut run_line: Option<usize> = None;
+    let mut run_rtl: Option<bool> = None;
     let mut boxes: Vec<(f64, f64)> = Vec::new();
     let mut continues_line = false;
     let mut ended_line = false;
@@ -111,6 +119,7 @@ pub(super) fn field_text_runs(
                         lengths: &mut Vec<u8>,
                         words: &mut Vec<u8>,
                         line: Option<usize>,
+                        rtl: Option<bool>,
                         boxes: &mut Vec<(f64, f64)>,
                         continues_line: bool| {
         let id = text_run_id(field, runs.len());
@@ -123,12 +132,21 @@ pub(super) fn field_text_runs(
         if let Some(geometry) = geometry.filter(|_| complete) &&
             let Some(line) = line.and_then(|line| line_rect(geometry, line))
         {
-            // The run spans its characters on its line; an empty one sits at the line's start.
-            let left = boxes.first().map_or(line.x0, |&(x, _)| x);
+            // The run spans its characters on its line; an empty one sits at the line's start. Its
+            // character positions are from its start edge: the right one if it is right to left.
+            let rtl = rtl.unwrap_or(geometry.rtl);
+            let start_edge = if rtl { line.x1 } else { line.x0 };
+            let left = boxes.iter().map(|&(x, _)| x).reduce(f64::min).unwrap_or(start_edge);
             let right = boxes.iter().map(|&(x, width)| x + width).fold(left, f64::max);
             node.set_bounds(Rect::new(left, line.y0, right, line.y1));
-            node.set_text_direction(TextDirection::LeftToRight);
-            node.set_character_positions(boxes.iter().map(|&(x, _)| (x - left) as f32).collect::<Vec<_>>());
+            let positions: Vec<f32> = if rtl {
+                node.set_text_direction(TextDirection::RightToLeft);
+                boxes.iter().map(|&(x, width)| (right - (x + width)) as f32).collect()
+            } else {
+                node.set_text_direction(TextDirection::LeftToRight);
+                boxes.iter().map(|&(x, _)| (x - left) as f32).collect()
+            };
+            node.set_character_positions(positions);
             node.set_character_widths(boxes.iter().map(|&(_, width)| width as f32).collect::<Vec<_>>());
         }
         if continues_line && let Some(previous) = runs.last_mut() {
@@ -142,7 +160,8 @@ pub(super) fn field_text_runs(
     let targets = selection.map(|(start, end)| [start, end]);
     let mut positions: [Option<(usize, usize)>; 2] = [None, None];
     let mut scalar_offset = 0;
-    // Where the previous character ended, for one without a glyph: (line, x).
+    // Where the previous character ended (its left edge if it is right to left), for one without a
+    // glyph: (line, x).
     let mut previous_end: Option<(usize, f64)> = None;
     for (start, end) in characters {
         let scalars = text[start..end].chars().count();
@@ -156,23 +175,35 @@ pub(super) fn field_text_runs(
             ended_line &&
             let (Some(geometry), Some(line)) = (geometry, run_line)
         {
-            placed = Some(line_rect(geometry, line).map(|rect| (line, rect.x0, 0.0)));
+            placed = Some(line_rect(geometry, line).map(|rect| {
+                let start_edge = if geometry.rtl { rect.x1 } else { rect.x0 };
+                (line, start_edge, 0.0, None)
+            }));
         }
         let line = placed.flatten().map(|(line, ..)| line);
+        let rtl = placed.flatten().and_then(|(.., rtl)| rtl);
         if !lengths.is_empty() && line.is_some() && run_line.is_some() && line != run_line {
             // A soft-wrapped line starts here.
-            push_run(&mut runs, start, &mut lengths, &mut words, run_line, &mut boxes, continues_line);
+            push_run(&mut runs, start, &mut lengths, &mut words, run_line, run_rtl, &mut boxes, continues_line);
             continues_line = false;
-        } else if lengths.len() == MAX_CHARACTERS_PER_RUN {
-            push_run(&mut runs, start, &mut lengths, &mut words, run_line, &mut boxes, continues_line);
+        } else if !lengths.is_empty() && rtl.is_some() && run_rtl.is_some() && rtl != run_rtl ||
+            lengths.len() == MAX_CHARACTERS_PER_RUN
+        {
+            // The direction changes, or the run is full: the line goes on in a new run.
+            push_run(&mut runs, start, &mut lengths, &mut words, run_line, run_rtl, &mut boxes, continues_line);
             continues_line = true;
         }
         if lengths.is_empty() {
             run_line = line;
+            run_rtl = None;
         }
-        if let Some((line, x, width)) = placed.flatten() {
+        if run_rtl.is_none() {
+            run_rtl = rtl;
+        }
+        if let Some((line, x, width, rtl)) = placed.flatten() {
             boxes.push((x, width));
-            previous_end = Some((line, x + width));
+            let rtl = rtl.or(run_rtl).unwrap_or(geometry.is_some_and(|geometry| geometry.rtl));
+            previous_end = Some((line, if rtl { x } else { x + width }));
         }
         if let Some(targets) = targets {
             for (position, target) in positions.iter_mut().zip(targets) {
@@ -189,16 +220,17 @@ pub(super) fn field_text_runs(
         scalar_offset += scalars;
         ended_line = breaks_line;
         if ended_line {
-            push_run(&mut runs, end, &mut lengths, &mut words, run_line, &mut boxes, continues_line);
+            push_run(&mut runs, end, &mut lengths, &mut words, run_line, run_rtl, &mut boxes, continues_line);
             continues_line = false;
-            // The next line, even if it is empty.
+            // The next line, even if it is empty, in its own direction.
             run_line = run_line.map(|line| line + 1);
+            run_rtl = None;
         }
     }
     // The rest of the text; an empty field, and an empty last line, get an empty run.
     if !lengths.is_empty() || runs.is_empty() || ended_line {
         let line = if runs.is_empty() && lengths.is_empty() { Some(0) } else { run_line };
-        push_run(&mut runs, text.len(), &mut lengths, &mut words, line, &mut boxes, continues_line);
+        push_run(&mut runs, text.len(), &mut lengths, &mut words, line, run_rtl, &mut boxes, continues_line);
     }
 
     let end_of_text = || {
@@ -216,30 +248,32 @@ pub(super) fn field_text_runs(
     (runs, selection)
 }
 
-/// Where the character made of the scalar values `scalars` is: (line, x, width). Its glyphs are on
-/// the line of its first one; a character without any (a hard line break) sits where the previous
-/// one ended, with no width.
+/// Where the character made of the scalar values `scalars` is: (line, x, width, whether it is
+/// right to left). Its glyphs are on the line of its first one; a character without any (a hard
+/// line break) sits where the previous one ended, with no width and no direction of its own.
 fn place_character(
     geometry: &FieldTextGeometry,
     scalars: std::ops::Range<usize>,
     previous_end: Option<(usize, f64)>,
-) -> Option<(usize, f64, f64)> {
-    let mut placed: Option<(usize, f64, f64)> = None;
+) -> Option<(usize, f64, f64, Option<bool>)> {
+    let mut placed: Option<(usize, f64, f64, bool)> = None;
     for character in geometry.characters.get(scalars).into_iter().flatten().flatten() {
         placed = Some(match placed {
-            None => (character.line, character.x, character.x + character.width),
-            Some((line, left, right)) if line == character.line => {
-                (line, left.min(character.x), right.max(character.x + character.width))
+            None => (character.line, character.x, character.x + character.width, character.rtl),
+            Some((line, left, right, rtl)) if line == character.line => {
+                (line, left.min(character.x), right.max(character.x + character.width), rtl)
             },
             Some(placed) => placed,
         });
     }
     match placed {
-        Some((line, left, right)) => Some((line, left, right - left)),
+        Some((line, left, right, rtl)) => Some((line, left, right - left, Some(rtl))),
         None => {
-            let (line, x) = previous_end
-                .or_else(|| geometry.lines.first().map(|line| (0, line.x0)))?;
-            Some((line, x, 0.0))
+            let (line, x) = previous_end.or_else(|| {
+                let first = geometry.lines.first()?;
+                Some((0, if geometry.rtl { first.x1 } else { first.x0 }))
+            })?;
+            Some((line, x, 0.0, None))
         },
     }
 }
@@ -251,8 +285,9 @@ fn line_rect(geometry: &FieldTextGeometry, line: usize) -> Option<Rect> {
         return Some(*rect);
     }
     let last = geometry.lines.last().filter(|_| line == geometry.lines.len())?;
-    let left = geometry.lines.first().map_or(last.x0, |first| first.x0);
-    Some(Rect::new(left, last.y1, left, last.y1 + last.height()))
+    let first = geometry.lines.first().unwrap_or(last);
+    let start_edge = if geometry.rtl { first.x1 } else { first.x0 };
+    Some(Rect::new(start_edge, last.y1, start_edge, last.y1 + last.height()))
 }
 
 /// A selection from assistive technology, in positions in a field's text runs, as UTF-16 offsets
@@ -366,11 +401,60 @@ mod tests {
                 continue;
             }
             let x = 100.0 + 10.0 * column as f64;
-            characters.push(Some(CharacterGeometry { line, x, width: 10.0 }));
+            characters.push(Some(CharacterGeometry { line, x, width: 10.0, rtl: false }));
             lines[line].x1 = x + 10.0;
             column += 1;
         }
-        FieldTextGeometry { lines, characters }
+        FieldTextGeometry { lines, characters, rtl: false }
+    }
+
+    #[test]
+    fn right_to_left() {
+        let field = NodeId(11);
+        // "אב cd" in a right-to-left field from x 100 to 150: א at the right edge, then ב and the
+        // space leftwards, and "cd" left to right at the left end.
+        let line = Rect::new(100.0, 50.0, 150.0, 70.0);
+        let character = |x: f64, rtl: bool| Some(CharacterGeometry { line: 0, x, width: 10.0, rtl });
+        let geometry = FieldTextGeometry {
+            lines: vec![line],
+            characters: vec![
+                character(140.0, true),
+                character(130.0, true),
+                character(120.0, true),
+                character(100.0, false),
+                character(110.0, false),
+            ],
+            rtl: true,
+        };
+        let (runs, selection) = field_text_runs(field, "אב cd", false, Some((1, 1)), Some(&geometry));
+        assert_eq!(runs.len(), 2);
+        let (rtl, ltr) = (&runs[0].node, &runs[1].node);
+        assert_eq!(rtl.value().as_deref(), Some("אב "));
+        assert_eq!(rtl.text_direction(), Some(TextDirection::RightToLeft));
+        assert_eq!(rtl.bounds(), Some(Rect::new(120.0, 50.0, 150.0, 70.0)));
+        assert_eq!(rtl.character_positions().unwrap(), &[0.0, 10.0, 20.0]);
+        assert_eq!(ltr.value().as_deref(), Some("cd"));
+        assert_eq!(ltr.text_direction(), Some(TextDirection::LeftToRight));
+        assert_eq!(ltr.bounds(), Some(Rect::new(100.0, 50.0, 120.0, 70.0)));
+        assert_eq!(ltr.character_positions().unwrap(), &[0.0, 10.0]);
+        // The two directions are one line.
+        assert_eq!(rtl.next_on_line(), Some(runs[1].id));
+        assert_eq!(ltr.previous_on_line(), Some(runs[0].id));
+        assert_eq!(selection.unwrap().focus, TextPosition { node: runs[0].id, character_index: 1 });
+
+        // A hard line break ends the line at its left end; the empty line after it starts at the
+        // right edge.
+        let geometry = FieldTextGeometry {
+            lines: vec![line],
+            characters: vec![character(140.0, true), character(130.0, true), None],
+            rtl: true,
+        };
+        let (runs, _) = field_text_runs(field, "אב\n", true, None, Some(&geometry));
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].node.bounds(), Some(Rect::new(130.0, 50.0, 150.0, 70.0)));
+        assert_eq!(runs[0].node.character_positions().unwrap(), &[0.0, 10.0, 20.0]);
+        assert_eq!(runs[1].node.bounds(), Some(Rect::new(150.0, 70.0, 150.0, 90.0)));
+        assert_eq!(runs[1].node.text_direction(), Some(TextDirection::RightToLeft));
     }
 
     #[test]

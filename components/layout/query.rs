@@ -1511,30 +1511,18 @@ pub(crate) fn process_text_rects_request(
             }
             (from, to)
         };
-        // Where a character offset is: each glyph's advance, shared by the characters it covers,
-        // as carets and selections are painted.
-        let x_at = |offset: Utf32CodeUnits| -> Au {
-            let mut index = characters.start;
-            let mut x = rect.min_x();
-            for glyph_store in text.glyphs.iter() {
-                for glyph in glyph_store.glyphs() {
-                    let count = glyph.character_count();
-                    let mut advance = glyph.advance();
-                    if glyph.char_is_word_separator() {
-                        advance += text.justification_adjustment;
-                    }
-                    if index + count > offset {
-                        let covered = (offset.0 - index.0) as i32;
-                        return x + advance.scale_by(covered as f32 / count.0.max(1) as f32);
-                    }
-                    index = index + count;
-                    x += advance;
-                }
+        // As carets and selections are painted (right-to-left text included).
+        let (x0, x1) = if text.is_empty_for_text_cursor {
+            (rect.min_x(), rect.min_x())
+        } else if from == to {
+            let x = rect.min_x() + text.caret_x(from);
+            (x, x)
+        } else {
+            match text.characters_x(from..to) {
+                Some((left, right)) => (rect.min_x() + left, rect.min_x() + right),
+                None => continue,
             }
-            x
         };
-        let x0 = if text.is_empty_for_text_cursor { rect.min_x() } else { x_at(from) };
-        let x1 = if from == to { x0 } else { x_at(to) };
         let rect = Rect::new(
             Point2D::new(x0, rect.min_y()),
             Size2D::new(x1 - x0, rect.height()),

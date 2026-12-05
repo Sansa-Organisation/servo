@@ -64,7 +64,7 @@ struct Piece {
 enum PieceKind {
     /// A text node's rendered characters: each one, its UTF-16 offset in the node, and where it is
     /// laid out.
-    Text(Vec<(char, u32, Option<(usize, f64, f64)>)>, u32),
+    Text(Vec<(char, u32, Option<(usize, f64, f64, bool)>)>, u32),
     /// A `<br>` alone on its line: an empty line, at (its parent, its index).
     EmptyLine(HostPosition),
 }
@@ -73,9 +73,11 @@ enum PieceKind {
 /// the run's transformed text, and the `<br>`s that hold an otherwise empty line.
 struct HostLayout {
     lines: Vec<Rect>,
-    characters: FxHashMap<(*const SharedTextRunData, usize), (usize, f64, f64)>,
+    characters: FxHashMap<(*const SharedTextRunData, usize), (usize, f64, f64, bool)>,
     empty_lines: Vec<OpaqueNode>,
-    horizontal_ltr: bool,
+    horizontal: bool,
+    /// Whether the host's base direction is right to left.
+    rtl: bool,
 }
 
 /// `host`'s text. `None` if it isn't laid out.
@@ -122,7 +124,7 @@ pub(super) fn editable_text(host: &ServoLayoutNode<'_>, context: &AccessibilityC
             PieceKind::Text(rendered, end) => {
                 for &(character, offset, placed) in rendered {
                     text.push(character);
-                    characters.push(placed.map(|(line, x, width)| CharacterGeometry { line, x, width }));
+                    characters.push(placed.map(|(line, x, width, rtl)| CharacterGeometry { line, x, width, rtl }));
                     positions.push((piece.node, offset));
                 }
                 end_of_previous = (piece.node, *end);
@@ -136,7 +138,11 @@ pub(super) fn editable_text(host: &ServoLayoutNode<'_>, context: &AccessibilityC
     for character in characters.iter_mut().flatten() {
         character.line = rank[character.line];
     }
-    let geometry = (layout.horizontal_ltr && !text.is_empty()).then_some(FieldTextGeometry { lines, characters });
+    let geometry = (layout.horizontal && !text.is_empty()).then_some(FieldTextGeometry {
+        lines,
+        characters,
+        rtl: layout.rtl,
+    });
 
     let selection = host.accessibility_document_selection().and_then(|(anchor, focus)| {
         let place = |(node, offset): (ServoLayoutNode<'_>, u32)| {
@@ -231,7 +237,7 @@ fn rendered_characters(
     content: &str,
     run_data: &Arc<SharedTextRunData>,
     layout: &HostLayout,
-) -> Vec<(char, u32, Option<(usize, f64, f64)>)> {
+) -> Vec<(char, u32, Option<(usize, f64, f64, bool)>)> {
     let pointer = Arc::as_ptr(run_data);
     let mut utf16 = 0;
     let mut rendered = Vec::new();
@@ -292,7 +298,8 @@ fn place_of(
 fn host_layout(host: &ServoLayoutNode<'_>, context: &AccessibilityContext) -> Option<HostLayout> {
     let fragments = host.fragments_for_pseudo(None);
     let mut texts: Vec<(Arc<TextFragment>, PhysicalRect<Au>)> = Vec::new();
-    let mut horizontal_ltr = true;
+    let mut horizontal = true;
+    let mut rtl = None;
     let mut laid_out = false;
     for fragment in &fragments {
         let Some(box_fragment) = fragment.retrieve_box_fragment() else {
@@ -300,7 +307,8 @@ fn host_layout(host: &ServoLayoutNode<'_>, context: &AccessibilityContext) -> Op
         };
         laid_out = true;
         let writing_mode = box_fragment.style().writing_mode;
-        horizontal_ltr &= writing_mode.is_horizontal() && writing_mode.is_bidi_ltr();
+        horizontal &= writing_mode.is_horizontal();
+        rtl.get_or_insert(!writing_mode.is_bidi_ltr());
         // Child fragments are positioned relative to their parent's content box (a positioning
         // fragment's own rectangle); start from where the host's parent content box is.
         let calculation: CumulativeContentRectCalculation = context.layout_thread.into();
@@ -337,13 +345,14 @@ fn host_layout(host: &ServoLayoutNode<'_>, context: &AccessibilityContext) -> Op
         }
         let pointer = Arc::as_ptr(&text.run_data);
         for (index, x, width) in character_boxes(text, rect.x0) {
-            characters.insert((pointer, index), (line, x, width));
+            characters.insert((pointer, index), (line, x, width, text.is_rtl));
         }
     }
     Some(HostLayout {
         lines,
         characters,
         empty_lines,
-        horizontal_ltr,
+        horizontal,
+        rtl: rtl.unwrap_or(false),
     })
 }
