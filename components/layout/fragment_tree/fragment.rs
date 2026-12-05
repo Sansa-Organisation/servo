@@ -19,6 +19,7 @@ use servo_base::print_tree::PrintTree;
 use servo_base::text::Utf32CodeUnits;
 use servo_url::ServoUrl;
 use style::Zero;
+use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style_traits::CSSPixel;
 use webrender_api::{FontInstanceKey, ImageKey};
@@ -117,6 +118,37 @@ pub(crate) struct TextFragment {
     /// Whether its glyphs are set upright in a vertical line (shaped top to bottom); otherwise a
     /// vertical line's text is turned sideways.
     pub upright: bool,
+}
+
+/// Kroma patch: which way a [`TextFragment`]'s line runs on the page, as its glyphs are painted.
+/// Distances "along the line" ([`GlyphCluster::x`], [`TextFragment::caret_x`], ...) are from
+/// the fragment's edge where that is: its left edge, its top edge, or its bottom edge in
+/// `sideways-lr` (painted turned anticlockwise).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LineDirection {
+    Rightward,
+    Downward,
+    Upward,
+}
+
+impl LineDirection {
+    pub(crate) fn of(writing_mode: WritingMode) -> Self {
+        if !writing_mode.is_vertical() {
+            LineDirection::Rightward
+        } else if writing_mode.is_sideways() &&
+            writing_mode.is_vertical_lr() &&
+            !writing_mode.intersects(WritingMode::LINE_INVERTED) &&
+            writing_mode.intersects(WritingMode::VERTICAL_SIDEWAYS)
+        {
+            LineDirection::Upward
+        } else {
+            LineDirection::Downward
+        }
+    }
+
+    pub(crate) fn is_vertical(self) -> bool {
+        self != LineDirection::Rightward
+    }
 }
 
 /// One glyph cluster of a [`TextFragment`], left to right as painted.
@@ -566,14 +598,72 @@ impl TextFragment {
         edges
     }
 
-    /// Whether or not the given point is within the vertical boundaries of this
-    /// [`TextFragment`].
+    /// Kroma patch: which way this fragment's line runs on the page.
+    pub(crate) fn line_direction(&self) -> LineDirection {
+        LineDirection::of(self.style().writing_mode)
+    }
+
+    /// Kroma patch: the part of `rect` (this fragment's rectangle, wherever it is placed) from
+    /// `start` to `end` along its line (see [`LineDirection`]), across its whole block extent.
+    pub(crate) fn line_span_rect(
+        &self,
+        rect: PhysicalRect<Au>,
+        start: Au,
+        end: Au,
+    ) -> PhysicalRect<Au> {
+        let (start, end) = (start.min(end), start.max(end));
+        match self.line_direction() {
+            LineDirection::Rightward => Rect::new(
+                Point2D::new(rect.min_x() + start, rect.min_y()),
+                Size2D::new(end - start, rect.height()),
+            ),
+            LineDirection::Downward => Rect::new(
+                Point2D::new(rect.min_x(), rect.min_y() + start),
+                Size2D::new(rect.width(), end - start),
+            ),
+            LineDirection::Upward => Rect::new(
+                Point2D::new(rect.min_x(), rect.max_y() - end),
+                Size2D::new(rect.width(), end - start),
+            ),
+        }
+    }
+
+    /// Kroma patch: a point given from this fragment's top left corner, as (how far along its
+    /// line, how far past its block-start edge), and the fragment's block extent. The block-start
+    /// edge is the top in horizontal text, the right edge in `vertical-rl` and `sideways-rl`.
+    fn line_coordinates(&self, point_in_fragment: Point2D<Au, CSSPixel>) -> (Au, Au, Au) {
+        let size = self.base.rect().size;
+        let writing_mode = self.style().writing_mode;
+        let across = |extent: Au, offset: Au| {
+            if writing_mode.is_vertical() && !writing_mode.is_vertical_lr() {
+                extent - offset
+            } else {
+                offset
+            }
+        };
+        match self.line_direction() {
+            LineDirection::Rightward => (point_in_fragment.x, point_in_fragment.y, size.height),
+            LineDirection::Downward => (
+                point_in_fragment.y,
+                across(size.width, point_in_fragment.x),
+                size.width,
+            ),
+            LineDirection::Upward => (
+                size.height - point_in_fragment.y,
+                across(size.width, point_in_fragment.x),
+                size.width,
+            ),
+        }
+    }
+
+    /// Whether or not the given point, from this fragment's top left corner, is within the
+    /// block extent of its line (between its top and bottom in horizontal text).
     pub(crate) fn point_is_within_vertical_boundaries(
         &self,
         point_in_fragment: Point2D<Au, CSSPixel>,
     ) -> bool {
-        let rect = &self.base.rect();
-        rect.min_y() <= point_in_fragment.y && rect.max_y() >= point_in_fragment.y
+        let (_, across, extent) = self.line_coordinates(point_in_fragment);
+        Au::zero() <= across && across <= extent
     }
 
     /// Find the distance between for point relative to a [`TextFragment`] for the
@@ -622,9 +712,13 @@ impl TextFragment {
         &self,
         point_in_fragment: Point2D<Au, CSSPixel>,
     ) -> Option<Utf32CodeUnits> {
-        // If the click was far enough above the top of the fragment, then pick the first index.
-        let max_vertical_offset = self.base.rect().height().scale_by(0.25);
-        if point_in_fragment.y < -max_vertical_offset {
+        // Kroma patch: along the line and across it, which in vertical text are y and x.
+        let (along, across, extent) = self.line_coordinates(point_in_fragment);
+
+        // If the click was far enough above the top of the fragment (before its block-start
+        // edge), then pick the first index.
+        let max_vertical_offset = extent.scale_by(0.25);
+        if across < -max_vertical_offset {
             return Some(self.character_range_in_dom_node.start);
         }
 
@@ -633,14 +727,14 @@ impl TextFragment {
         //
         // TODO: It would be nice to just return the last offset here, but <textarea>
         // does not currently make a fragment for all selection indices.
-        if point_in_fragment.y > self.base.rect().max_y() + max_vertical_offset {
+        if across > extent + max_vertical_offset {
             return None;
         }
 
         // The half of a cluster the point is in: its left half is before its characters in
         // left-to-right text and after them in right-to-left text.
         for cluster in self.glyph_clusters() {
-            if cluster.x + cluster.advance.scale_by(0.5) >= point_in_fragment.x {
+            if cluster.x + cluster.advance.scale_by(0.5) >= along {
                 return Some(if self.is_rtl {
                     cluster.characters.end
                 } else {
@@ -668,8 +762,22 @@ impl TextFragment {
             }
         }
 
-        // TODO: This is not correct for vertical and right-to-left writing modes.
-        rect.size.width -= hanging_advance;
+        // Kroma patch: the hanging advance is at the line's end: where its glyphs end as painted,
+        // or start in right-to-left text. That is the left, top or bottom (`sideways-lr`) edge,
+        // not the right one, in right-to-left text and in `sideways-lr` unless both.
+        let direction = self.line_direction();
+        let at_min_edge = self.is_rtl != (direction == LineDirection::Upward);
+        if direction.is_vertical() {
+            if at_min_edge {
+                rect.origin.y += hanging_advance;
+            }
+            rect.size.height -= hanging_advance;
+        } else {
+            if at_min_edge {
+                rect.origin.x += hanging_advance;
+            }
+            rect.size.width -= hanging_advance;
+        }
 
         rect
     }

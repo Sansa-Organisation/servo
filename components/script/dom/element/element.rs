@@ -1391,9 +1391,10 @@ impl<'dom> LayoutDom<'dom, Element> {
                 }
             });
 
+        // Kroma patch: `size` is the field's inline size, its height in vertical text.
         if let Some(size) = size {
             let value = specified::NoCalcLength::from_servo_character_width(size);
-            push(PropertyDeclaration::Width(
+            push(PropertyDeclaration::InlineSize(
                 specified::Size::LengthPercentage(NonNegative(
                     specified::LengthPercentage::Length(value),
                 )),
@@ -1539,8 +1540,10 @@ impl<'dom> LayoutDom<'dom, Element> {
                 // scrollbar size into consideration (but we don't have a scrollbar yet!)
                 //
                 // https://html.spec.whatwg.org/multipage/#textarea-effective-width
+                // Kroma patch: `cols` and `rows` are the inline and block sizes, so a vertical
+                // text area is `cols` characters tall and `rows` lines wide.
                 let value = specified::NoCalcLength::from_servo_character_width(cols);
-                push(PropertyDeclaration::Width(
+                push(PropertyDeclaration::InlineSize(
                     specified::Size::LengthPercentage(NonNegative(
                         specified::LengthPercentage::Length(value),
                     )),
@@ -1558,7 +1561,7 @@ impl<'dom> LayoutDom<'dom, Element> {
                 //
                 // https://html.spec.whatwg.org/multipage/#textarea-effective-height
                 let value = specified::NoCalcLength::from_em(rows as CSSFloat);
-                push(PropertyDeclaration::Height(
+                push(PropertyDeclaration::BlockSize(
                     specified::Size::LengthPercentage(NonNegative(
                         specified::LengthPercentage::Length(value),
                     )),

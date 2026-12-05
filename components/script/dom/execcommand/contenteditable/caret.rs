@@ -360,18 +360,135 @@ fn word_edge(
 }
 
 /// The start or end of the line the caret is on, as laid out: the character nearest to a point
-/// just outside the editing host's left or right edge, level with the caret.
+/// just outside the editing host's left or right edge (top or bottom edge in vertical text), level
+/// with the caret.
 fn line_edge(cx: &mut JSContext, host: &Node, from: &Position, forward: bool) -> Option<Position> {
     let caret = caret_rect(cx, from)?;
     let host_rect = host.border_boxes(cx).into_iter().next()?;
-    // The line's end is at its left edge in right-to-left text.
-    let x = if forward != is_right_to_left(&from.0) {
-        host_rect.max_x() + Au::from_f32_px(1.)
+    let lines = Lines::of(&from.0);
+    // The line's end is at its left edge in right-to-left text (its top in right-to-left
+    // vertical text, its bottom in `sideways-lr`).
+    let towards_max = forward != (is_right_to_left(&from.0) != lines.upward);
+    let along = if towards_max {
+        lines.along_max(&host_rect) + Au::from_f32_px(1.)
     } else {
-        host_rect.min_x() - Au::from_f32_px(1.)
+        lines.along_min(&host_rect) - Au::from_f32_px(1.)
     };
-    let y = caret.origin.y + caret.size.height / 2;
-    nearest_position(cx, host, Point2D::new(x, y))
+    nearest_position(cx, host, lines.point(along, lines.across_centre(&caret)))
+}
+
+/// Kroma patch: the writing mode of the text at `node`: that of the element it is in.
+pub(crate) fn writing_mode_of(node: &Node) -> style::logical_geometry::WritingMode {
+    node.inclusive_ancestors(ShadowIncluding::No)
+        .find_map(DomRoot::downcast::<crate::dom::Element>)
+        .and_then(|element| element.style())
+        .map_or(style::logical_geometry::WritingMode::empty(), |style| {
+            style.writing_mode
+        })
+}
+
+/// Kroma patch: the geometry of lines in some text. Horizontal lines run along x and follow each
+/// other down the page; vertical lines run along y (down, or up in `sideways-lr`) and follow each
+/// other leftward (`vertical-rl`, `sideways-rl`) or rightward. "Along" is the coordinate along a
+/// line, "across" the one lines follow each other in.
+#[derive(Clone, Copy)]
+struct Lines {
+    vertical: bool,
+    /// Vertical lines run up the page.
+    upward: bool,
+    /// The next line is at a smaller coordinate across (leftward).
+    next_is_before: bool,
+}
+
+impl Lines {
+    fn of(node: &Node) -> Self {
+        let writing_mode = writing_mode_of(node);
+        let vertical = writing_mode.is_vertical();
+        let upward = vertical &&
+            writing_mode.is_sideways() &&
+            writing_mode.is_vertical_lr() &&
+            !writing_mode.intersects(style::logical_geometry::WritingMode::LINE_INVERTED) &&
+            writing_mode.intersects(style::logical_geometry::WritingMode::VERTICAL_SIDEWAYS);
+        Lines {
+            vertical,
+            upward,
+            next_is_before: vertical && !writing_mode.is_vertical_lr(),
+        }
+    }
+
+    fn point(&self, along: Au, across: Au) -> Point2D<Au, CSSPixel> {
+        if self.vertical {
+            Point2D::new(across, along)
+        } else {
+            Point2D::new(along, across)
+        }
+    }
+
+    fn along(&self, rect: &Rect<Au, CSSPixel>) -> Au {
+        if self.vertical {
+            rect.origin.y
+        } else {
+            rect.origin.x
+        }
+    }
+
+    fn along_min(&self, rect: &Rect<Au, CSSPixel>) -> Au {
+        if self.vertical {
+            rect.min_y()
+        } else {
+            rect.min_x()
+        }
+    }
+
+    fn along_max(&self, rect: &Rect<Au, CSSPixel>) -> Au {
+        if self.vertical {
+            rect.max_y()
+        } else {
+            rect.max_x()
+        }
+    }
+
+    /// Where a caret's rectangle is across: vertical text is centred on its line (sideways and
+    /// upright text, in fonts of any size), horizontal text keeps its top edge.
+    fn across(&self, rect: &Rect<Au, CSSPixel>) -> Au {
+        if self.vertical {
+            self.across_centre(rect)
+        } else {
+            rect.origin.y
+        }
+    }
+
+    fn across_centre(&self, rect: &Rect<Au, CSSPixel>) -> Au {
+        if self.vertical {
+            rect.origin.x + rect.size.width / 2
+        } else {
+            rect.origin.y + rect.size.height / 2
+        }
+    }
+
+    /// How thick a caret's rectangle is across the line.
+    fn thickness(&self, rect: &Rect<Au, CSSPixel>) -> Au {
+        if self.vertical {
+            rect.size.width
+        } else {
+            rect.size.height
+        }
+    }
+
+    /// A coordinate across, `distance` beyond `rect` towards the next line (`forward`) or the
+    /// previous one.
+    fn beyond(&self, rect: &Rect<Au, CSSPixel>, distance: Au, forward: bool) -> Au {
+        let (min, max) = if self.vertical {
+            (rect.min_x(), rect.max_x())
+        } else {
+            (rect.min_y(), rect.max_y())
+        };
+        if forward != self.next_is_before {
+            max + distance
+        } else {
+            min - distance
+        }
+    }
 }
 
 /// Whether the text at `node` is right to left: the `direction` of the element it is in.
@@ -405,8 +522,25 @@ fn host_edge(texts: &[DomRoot<Node>], forward: bool) -> Position {
     }
 }
 
-/// A line, or a page, up or down, keeping to the horizontal position the first of a run of such
-/// moves started from. Past the first or last line, the caret goes to the start or end of the
+/// Kroma patch: a move by lines or pages in one text node (a text area's value), as laid out:
+/// the UTF-16 offset it goes to, if the text has been laid out.
+pub(crate) fn line_move_in_text_node(
+    cx: &mut JSContext,
+    text: &Node,
+    offset: u32,
+    forward: bool,
+    motion: EditingMotion,
+) -> Option<u32> {
+    let container = text.GetParentNode()?;
+    let texts = vec![DomRoot::from_ref(text)];
+    let from = (DomRoot::from_ref(text), offset);
+    let document = text.owner_doc();
+    let (node, offset) = vertical_move(cx, &document, &container, &texts, &from, forward, motion)?;
+    (&*node == text).then_some(offset)
+}
+
+/// A line, or a page, up or down (left or right in vertical text), keeping to the position along
+/// the line the first of a run of such moves started from. Past the first or last line, the caret goes to the start or end of the
 /// editing host.
 fn vertical_move(
     cx: &mut JSContext,
@@ -418,18 +552,27 @@ fn vertical_move(
     motion: EditingMotion,
 ) -> Option<Position> {
     let caret = caret_rect(cx, from)?;
+    // Kroma patch: in vertical text lines are columns, following each other leftward or
+    // rightward, and the goal is a position down the line.
+    let lines = Lines::of(&from.0);
     let address = from.0.to_opaque().0;
     let x = GOAL_X
         .with(|goal| goal.get())
         .filter(|(_, node, offset)| *node == address && *offset == from.1)
         .map(|(x, ..)| Au::from_f32_px(x))
-        .unwrap_or(caret.origin.x);
-    // The caret's rectangle may be shorter than its line (line-height adds space above and
+        .unwrap_or(lines.along(&caret));
+    // The caret's rectangle may be thinner than its line (line-height adds space above and
     // below), so look further and further away until a point is on another line.
-    let height = caret.size.height.max(Au::from_f32_px(1.));
+    let height = lines.thickness(&caret).max(Au::from_f32_px(1.));
     let distances: Vec<Au> = match motion {
         EditingMotion::Page => {
-            vec![Au::from_f32_px((document.window().InnerHeight() as f32 * 0.85).max(1.))]
+            let window = document.window();
+            let page = if lines.vertical {
+                window.InnerWidth()
+            } else {
+                window.InnerHeight()
+            };
+            vec![Au::from_f32_px((page as f32 * 0.85).max(1.))]
         },
         _ => [0.05, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0]
             .iter()
@@ -437,17 +580,14 @@ fn vertical_move(
             .collect(),
     };
     let on_another_line = |cx: &mut JSContext, target: &Position| {
-        caret_rect(cx, target)
-            .is_some_and(|rect| (rect.origin.y - caret.origin.y).abs() >= Au::from_f32_px(1.))
+        caret_rect(cx, target).is_some_and(|rect| {
+            (lines.across(&rect) - lines.across(&caret)).abs() >= Au::from_f32_px(1.)
+        })
     };
     let mut found = None;
     for distance in distances {
-        let y = if forward {
-            caret.max_y() + distance
-        } else {
-            caret.min_y() - distance
-        };
-        if let Some(target) = nearest_position(cx, host, Point2D::new(x, y)) &&
+        let y = lines.beyond(&caret, distance, forward);
+        if let Some(target) = nearest_position(cx, host, lines.point(x, y)) &&
             on_another_line(cx, &target)
         {
             found = Some(target);

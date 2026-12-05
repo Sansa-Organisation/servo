@@ -9,12 +9,13 @@
 
 use std::cell::{Ref, RefMut};
 
-use embedder_traits::EditingAction;
+use embedder_traits::{EditingAction, EditingDirection, EditingMotion};
 use js::context::JSContext;
 use layout_api::QueryMsg;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::inheritance::Castable;
 use script_bindings::refcounted::Trusted;
+use script_bindings::root::DomRoot;
 use servo_base::text::Utf16CodeUnits;
 
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
@@ -24,6 +25,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::event::inputevent::{InputEvent, InputEventFlags};
 use crate::dom::event::{EventBubbles, EventCancelable, EventFlags};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::execcommand::contenteditable::caret::line_move_in_text_node;
 use crate::dom::html::form_controls::text_input::{
     Lines, SelectionDirection, SelectionState, TextInput,
 };
@@ -34,6 +36,11 @@ use crate::dom::{Element, Event};
 
 pub(crate) trait TextControlElement {
     fn as_element(&self) -> &Element;
+    /// Kroma patch: for a control with several lines (a text area), the text node showing its
+    /// value, whose lines as laid out (soft-wrapped ones too) moves by lines follow.
+    fn laid_out_lines_text(&self) -> Option<DomRoot<Node>> {
+        None
+    }
     fn text_input<'a>(&'a self) -> Ref<'a, TextInput<EmbedderClipboardProvider>>;
     fn text_input_mut<'a>(&'a self) -> RefMut<'a, TextInput<EmbedderClipboardProvider>>;
     fn selection_api_applies(&self) -> bool;
@@ -65,6 +72,30 @@ pub(crate) trait TextControlElement {
         let canceled = self.maybe_fire_beforeinput_event_for_editing_action(cx, &action);
         if canceled {
             return false;
+        }
+
+        // Kroma patch: a move by lines goes to the line above or below as laid out (to the left
+        // or right in vertical text), keeping to the position along the line.
+        if let EditingAction::MoveCursor(
+            direction,
+            motion @ (EditingMotion::Line | EditingMotion::Page),
+            modify,
+        ) = action &&
+            let Some(text) = self.laid_out_lines_text()
+        {
+            let from = self.text_input().edit_point_utf16();
+            if let Some(to) = line_move_in_text_node(
+                cx,
+                &text,
+                from.0,
+                direction == EditingDirection::Forward,
+                motion,
+            ) {
+                self.text_input_mut()
+                    .move_edit_point_to_utf16(Utf16CodeUnits(to), modify);
+                self.handle_key_reaction(cx, KeyReaction::RedrawSelection);
+                return true;
+            }
         }
 
         let key_reaction = self.text_input_mut().perform_editing_action(action);

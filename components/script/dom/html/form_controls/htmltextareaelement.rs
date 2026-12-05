@@ -246,6 +246,10 @@ impl TextControlElement for HTMLTextAreaElement {
         self.upcast()
     }
 
+    fn laid_out_lines_text(&self) -> Option<DomRoot<Node>> {
+        self.text_input_widget.borrow().value_text_node()
+    }
+
     fn text_input(&self) -> Ref<'_, TextInput<EmbedderClipboardProvider>> {
         self.text_input.borrow()
     }

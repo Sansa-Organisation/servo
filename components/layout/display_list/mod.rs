@@ -62,7 +62,8 @@ use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler
 use crate::fragment_tree::{
     BackgroundMode, BaseFragment, BoxFragment, BoxFragmentWithStyle,
     CumulativeContentRectCalculation, Fragment, FragmentFlags, FragmentStatus, FragmentTree,
-    IFrameFragment, ImageFragment, PositioningFragment, SpecificLayoutInfo, Tag, TextFragment,
+    IFrameFragment, ImageFragment, LineDirection, PositioningFragment, SpecificLayoutInfo, Tag,
+    TextFragment,
 };
 use crate::geom::{
     LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
@@ -1236,9 +1237,7 @@ impl Fragment {
     ) {
         use style::logical_geometry::WritingMode;
         let metrics = &fragment.font_metrics;
-        let clockwise = !(writing_mode.is_sideways() && writing_mode.is_vertical_lr() &&
-            !writing_mode.intersects(WritingMode::LINE_INVERTED) &&
-            writing_mode.intersects(WritingMode::VERTICAL_SIDEWAYS));
+        let clockwise = LineDirection::of(writing_mode) != LineDirection::Upward;
         let block_start_is_left = writing_mode.is_vertical_lr();
         let from_block_start = |distance: Au| {
             if block_start_is_left {
@@ -1305,6 +1304,9 @@ impl Fragment {
         );
         builder.wr().pop_reference_frame();
 
+        // The selection and caret are painted where they are on the page, under the text.
+        Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
+
         let local_rect = PhysicalRect::new(
             PhysicalPoint::new(Au::zero(), local_baseline - metrics.ascent),
             PhysicalSize::new(rect.size.height, rect.size.width),
@@ -1319,13 +1321,12 @@ impl Fragment {
             fragment,
             builder,
             state,
-            None, /* selection in vertical text isn't painted yet */
+            None, /* the selection is painted above, on the page */
             local_rect,
             PhysicalPoint::new(Au::zero(), local_baseline),
             Some(&vertical),
         );
         builder.turned_spatial_id = None;
-        let _ = line_box_rect;
     }
 
     /// Paint a text fragment whose line runs along the x axis of the space it is painted in:
@@ -1715,7 +1716,9 @@ impl Fragment {
         );
     }
 
-    // TODO: This caret/text selection implementation currently does not account for vertical text.
+    /// The selection and caret in a text fragment, painted where they are on the page (in vertical
+    /// text, before the text's turned frame): the selection across the line box, the caret across
+    /// the fragment's line.
     fn build_display_list_for_text_selection(
         fragment: &TextFragment,
         builder: &mut DisplayListBuilder<'_>,
@@ -1761,16 +1764,24 @@ impl Fragment {
             }
         };
 
-        let fragment_rect = fragment.base.rect();
-        let fragment_origin =
-            (state.origin + fragment_rect.origin.to_vector()) + Vector2D::new(start_x, Au::zero());
+        // Kroma patch: distances along the line, which runs down (or up) in vertical text.
+        let fragment_rect = fragment.base.rect().translate(state.origin.to_vector());
+        let span = fragment.line_span_rect(fragment_rect, start_x, end_x);
+        let vertical = fragment.line_direction().is_vertical();
 
         let parent_style = fragment.style();
         if !selection_character_range.is_empty() {
-            let selection_rect = Rect::new(
-                Point2D::new(fragment_origin.x, line_box_rect.min_y()),
-                Size2D::new(end_x - start_x, line_box_rect.height()),
-            )
+            let selection_rect = if vertical {
+                Rect::new(
+                    Point2D::new(line_box_rect.min_x(), span.min_y()),
+                    Size2D::new(line_box_rect.width(), span.height()),
+                )
+            } else {
+                Rect::new(
+                    Point2D::new(span.min_x(), line_box_rect.min_y()),
+                    Size2D::new(span.width(), line_box_rect.height()),
+                )
+            }
             .to_webrender();
 
             let unfocused_color = *UNFOCUSED_SELECTION_COLOR;
@@ -1802,13 +1813,21 @@ impl Fragment {
             return;
         }
 
-        let insertion_point_rect = Rect::new(
-            fragment_origin,
-            Size2D::new(
-                INSERTION_POINT_LOGICAL_WIDTH,
-                fragment.font_metrics.line_gap,
-            ),
-        )
+        let insertion_point_rect = if vertical {
+            // Across the line: as wide as the fragment.
+            Rect::new(
+                span.origin,
+                Size2D::new(fragment_rect.width(), INSERTION_POINT_LOGICAL_WIDTH),
+            )
+        } else {
+            Rect::new(
+                span.origin,
+                Size2D::new(
+                    INSERTION_POINT_LOGICAL_WIDTH,
+                    fragment.font_metrics.line_gap,
+                ),
+            )
+        }
         .to_webrender();
 
         let color = parent_style.get_color();

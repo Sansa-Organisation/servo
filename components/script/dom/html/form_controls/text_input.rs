@@ -562,6 +562,37 @@ impl<T: ClipboardProvider> TextInput<T> {
         self.update_selection_direction();
     }
 
+    /// Kroma patch: the edit point (the selection's focus) as a UTF-16 offset in the text.
+    pub(crate) fn edit_point_utf16(&self) -> Utf16CodeUnits {
+        self.rope.index_to_utf16_offset(self.edit_point)
+    }
+
+    /// Kroma patch: move the edit point to a UTF-16 offset in the text, extending the selection
+    /// to it or collapsing the selection there, as a move by lines does.
+    pub(crate) fn move_edit_point_to_utf16(
+        &mut self,
+        offset: Utf16CodeUnits,
+        update_selection: ModifySelection,
+    ) {
+        let index = self
+            .rope
+            .utf8_offset_to_rope_index(self.rope.utf16_offset_to_utf8_offset(offset));
+        match update_selection {
+            ModifySelection::Yes => {
+                if self.selection_origin.is_none() {
+                    self.selection_origin = Some(self.edit_point);
+                }
+                self.edit_point = index;
+                self.update_selection_direction();
+            },
+            ModifySelection::No => {
+                self.clear_selection();
+                self.edit_point = index;
+            },
+        }
+        self.assert_ok_selection();
+    }
+
     pub fn modify_selection_or_edit_point(
         &mut self,
         amount: isize,

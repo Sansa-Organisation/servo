@@ -1404,8 +1404,9 @@ fn rendered_text_collection_steps(
 /// text node `node`, in the coordinates of [`process_box_areas_request`]: one per text fragment the
 /// range touches, each as tall as its fragment. An empty range gives a zero-width rectangle where
 /// a caret at `start` is painted: in the fragment that contains `start`, or that ends there when no
-/// fragment contains it (the end of the text). Horizontal, left-to-right text only, as selections
-/// and carets are painted.
+/// fragment contains it (the end of the text). As selections and carets are painted: in vertical
+/// text the rectangles run down the line (up it in `sideways-lr`), each as wide as its fragment,
+/// and a caret is a zero-height rectangle across the line.
 ///
 /// For an element, the caret placeholder its generated text left on an otherwise empty line: for a
 /// `<br>`, where a caret just before it is painted.
@@ -1511,22 +1512,20 @@ pub(crate) fn process_text_rects_request(
             }
             (from, to)
         };
-        // As carets and selections are painted (right-to-left text included).
-        let (x0, x1) = if text.is_empty_for_text_cursor {
-            (rect.min_x(), rect.min_x())
+        // As carets and selections are painted (right-to-left and vertical text included):
+        // distances along the line.
+        let (start, end) = if text.is_empty_for_text_cursor {
+            (Au::zero(), Au::zero())
         } else if from == to {
-            let x = rect.min_x() + text.caret_x(from);
-            (x, x)
+            let along = text.caret_x(from);
+            (along, along)
         } else {
             match text.characters_x(from..to) {
-                Some((left, right)) => (rect.min_x() + left, rect.min_x() + right),
+                Some(edges) => edges,
                 None => continue,
             }
         };
-        let rect = Rect::new(
-            Point2D::new(x0, rect.min_y()),
-            Size2D::new(x1 - x0, rect.height()),
-        );
+        let rect = text.line_span_rect(*rect, start, end);
         if let Some(rect) = transform_au_rectangle(rect, transform) {
             rects.push(rect);
         }

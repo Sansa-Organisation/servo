@@ -53,6 +53,14 @@ impl TextInputWidget {
             .update_placeholder(cx, element);
     }
 
+    /// Kroma patch: the text node that shows the value.
+    pub(crate) fn value_text_node(&self) -> Option<DomRoot<Node>> {
+        let shadow_tree = self.shadow_tree.borrow();
+        Some(DomRoot::upcast(
+            shadow_tree.as_ref()?.value_character_data()?,
+        ))
+    }
+
     /// Returns whether `new_range` was successfully set on an existing text run.
     pub(crate) fn set_text_run_selection(
         &self,

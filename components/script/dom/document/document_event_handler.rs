@@ -69,7 +69,7 @@ use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepadevent::GamepadEventType;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
-use crate::dom::execcommand::contenteditable::caret::is_right_to_left;
+use crate::dom::execcommand::contenteditable::caret::{is_right_to_left, writing_mode_of};
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
@@ -2319,6 +2319,79 @@ impl DocumentEventHandler {
         event.upcast::<Event>().mark_as_handled();
     }
 
+    /// The text the caret is in: a field's, or the element holding the caret in an editing host.
+    fn caret_text_node(
+        cx: &mut JSContext,
+        document: &crate::dom::Document,
+        node: &Node,
+    ) -> Option<DomRoot<Node>> {
+        use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
+        if node.is::<HTMLInputElement>() ||
+            node.is::<crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement>()
+        {
+            return Some(DomRoot::from_ref(node));
+        }
+        document.GetSelection(cx).and_then(|selection| selection.GetFocusNode(cx))
+    }
+
+    /// Kroma patch: in vertical text the arrow keys move the caret as shown, as if the text were
+    /// turned back to horizontal: the key along the line is the one that moves by characters, the
+    /// one across it moves by lines. Returns the event with the key it stands for in horizontal
+    /// text, if that is another key.
+    fn arrow_keys_turned_with_text(
+        cx: &mut JSContext,
+        document: &crate::dom::Document,
+        node: &Node,
+        event: &KeyboardTypesEvent,
+    ) -> Option<KeyboardTypesEvent> {
+        use style::logical_geometry::WritingMode;
+        let Key::Named(key) = &event.key else {
+            return None;
+        };
+        if !matches!(
+            key,
+            NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown
+        ) {
+            return None;
+        }
+        let text = Self::caret_text_node(cx, document, node)?;
+        let writing_mode = writing_mode_of(&text);
+        if !writing_mode.is_vertical() {
+            return None;
+        }
+        // Lines run down the page, or up it in `sideways-lr`, and follow each other leftward
+        // (`vertical-rl`, `sideways-rl`) or rightward.
+        let upward = writing_mode.is_sideways() &&
+            writing_mode.is_vertical_lr() &&
+            !writing_mode.intersects(WritingMode::LINE_INVERTED) &&
+            writing_mode.intersects(WritingMode::VERTICAL_SIDEWAYS);
+        let next_line_is_left = !writing_mode.is_vertical_lr();
+        let (towards_line_end, towards_line_start) = if upward {
+            (NamedKey::ArrowUp, NamedKey::ArrowDown)
+        } else {
+            (NamedKey::ArrowDown, NamedKey::ArrowUp)
+        };
+        let (towards_next_line, towards_previous_line) = if next_line_is_left {
+            (NamedKey::ArrowLeft, NamedKey::ArrowRight)
+        } else {
+            (NamedKey::ArrowRight, NamedKey::ArrowLeft)
+        };
+        let horizontal = if *key == towards_line_end {
+            NamedKey::ArrowRight
+        } else if *key == towards_line_start {
+            NamedKey::ArrowLeft
+        } else if *key == towards_next_line {
+            NamedKey::ArrowDown
+        } else if *key == towards_previous_line {
+            NamedKey::ArrowUp
+        } else {
+            return None;
+        };
+        let mut turned = event.clone();
+        turned.key = Key::Named(horizontal);
+        Some(turned)
+    }
+
     /// The left and right arrow keys move the caret left and right as shown: in right-to-left text
     /// (a field, or the element holding the caret in an editing host, with `direction: rtl`),
     /// left is forward. Home, End and the Emacs keys stay logical.
@@ -2330,7 +2403,6 @@ impl DocumentEventHandler {
         action: embedder_traits::EditingAction,
     ) -> embedder_traits::EditingAction {
         use embedder_traits::{EditingAction, EditingDirection};
-        use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 
         let EditingAction::MoveCursor(direction, motion, modify) = action else {
             return action;
@@ -2338,14 +2410,8 @@ impl DocumentEventHandler {
         if !matches!(event.key, Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)) {
             return action;
         }
-        let right_to_left = if node.is::<HTMLInputElement>() ||
-            node.is::<crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement>()
-        {
-            is_right_to_left(node)
-        } else {
-            let focus = document.GetSelection(cx).and_then(|selection| selection.GetFocusNode(cx));
-            focus.is_some_and(|focus| is_right_to_left(&focus))
-        };
+        let right_to_left = Self::caret_text_node(cx, document, node)
+            .is_some_and(|text| is_right_to_left(&text));
         if !right_to_left {
             return action;
         }
@@ -2376,8 +2442,12 @@ impl DocumentEventHandler {
         {
             return input_event_result | InputEventResult::Consumed;
         }
-        if let Some(editing_action) = editing_action_from_keyboard_event(event) {
-            let editing_action = Self::arrow_keys_follow_direction(cx, &document, node, event, editing_action);
+        // Kroma patch: in vertical text the arrow keys are turned with the text.
+        let turned = Self::arrow_keys_turned_with_text(cx, &document, node, event);
+        let editing_event = turned.as_ref().unwrap_or(event);
+        if let Some(editing_action) = editing_action_from_keyboard_event(editing_event) {
+            let editing_action =
+                Self::arrow_keys_follow_direction(cx, &document, node, editing_event, editing_action);
             let editing_host = document.editing_context(cx.no_gc(), node);
             if editing_host.perform_editing_action(cx, editing_action) {
                 return input_event_result | InputEventResult::Consumed;
