@@ -69,6 +69,7 @@ use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepadevent::GamepadEventType;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+use crate::dom::execcommand::contenteditable::caret::is_right_to_left;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
@@ -2318,6 +2319,43 @@ impl DocumentEventHandler {
         event.upcast::<Event>().mark_as_handled();
     }
 
+    /// The left and right arrow keys move the caret left and right as shown: in right-to-left text
+    /// (a field, or the element holding the caret in an editing host, with `direction: rtl`),
+    /// left is forward. Home, End and the Emacs keys stay logical.
+    fn arrow_keys_follow_direction(
+        cx: &mut JSContext,
+        document: &crate::dom::Document,
+        node: &Node,
+        event: &KeyboardTypesEvent,
+        action: embedder_traits::EditingAction,
+    ) -> embedder_traits::EditingAction {
+        use embedder_traits::{EditingAction, EditingDirection};
+        use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
+
+        let EditingAction::MoveCursor(direction, motion, modify) = action else {
+            return action;
+        };
+        if !matches!(event.key, Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)) {
+            return action;
+        }
+        let right_to_left = if node.is::<HTMLInputElement>() ||
+            node.is::<crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement>()
+        {
+            is_right_to_left(node)
+        } else {
+            let focus = document.GetSelection(cx).and_then(|selection| selection.GetFocusNode(cx));
+            focus.is_some_and(|focus| is_right_to_left(&focus))
+        };
+        if !right_to_left {
+            return action;
+        }
+        let direction = match direction {
+            EditingDirection::Forward => EditingDirection::Backward,
+            EditingDirection::Backward => EditingDirection::Forward,
+        };
+        EditingAction::MoveCursor(direction, motion, modify)
+    }
+
     pub(crate) fn run_default_keydown_handler(
         &self,
         cx: &mut JSContext,
@@ -2339,6 +2377,7 @@ impl DocumentEventHandler {
             return input_event_result | InputEventResult::Consumed;
         }
         if let Some(editing_action) = editing_action_from_keyboard_event(event) {
+            let editing_action = Self::arrow_keys_follow_direction(cx, &document, node, event, editing_action);
             let editing_host = document.editing_context(cx.no_gc(), node);
             if editing_host.perform_editing_action(cx, editing_action) {
                 return input_event_result | InputEventResult::Consumed;

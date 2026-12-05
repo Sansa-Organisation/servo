@@ -536,14 +536,20 @@ impl<T: ClipboardProvider> TextInput<T> {
         }
 
         // If there's a selection and we are moving by words or characters, we just collapse
-        // the selection in the direction of the motion.
-        let new_edit_point = if amount > 0 {
+        // the selection in the direction of the motion. To the start or end of the line or the
+        // text, we go there from that end of the selection.
+        let edge = if amount > 0 {
             self.selection_end()
         } else {
             self.selection_start()
         };
         self.clear_selection();
-        self.edit_point = new_edit_point;
+        self.edit_point = match movement {
+            RopeMovement::LineStartOrEnd | RopeMovement::RopeStartOrEnd => {
+                self.rope.move_by(edge, movement, amount)
+            },
+            _ => edge,
+        };
     }
 
     pub fn modify_selection(&mut self, amount: isize, movement: RopeMovement) {

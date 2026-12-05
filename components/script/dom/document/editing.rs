@@ -959,7 +959,7 @@ pub(crate) fn editing_action_from_keyboard_event(
         })
         .optional_shortcut(cfg!(target_os = "macos"), Modifiers::CONTROL, 'E', || {
             Some(EditingAction::MoveCursor(
-                EditingDirection::Backward,
+                EditingDirection::Forward,
                 EditingMotion::LineStartOrEnd,
                 update_selection,
             ))

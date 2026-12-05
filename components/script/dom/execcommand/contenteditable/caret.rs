@@ -364,13 +364,23 @@ fn word_edge(
 fn line_edge(cx: &mut JSContext, host: &Node, from: &Position, forward: bool) -> Option<Position> {
     let caret = caret_rect(cx, from)?;
     let host_rect = host.border_boxes(cx).into_iter().next()?;
-    let x = if forward {
+    // The line's end is at its left edge in right-to-left text.
+    let x = if forward != is_right_to_left(&from.0) {
         host_rect.max_x() + Au::from_f32_px(1.)
     } else {
         host_rect.min_x() - Au::from_f32_px(1.)
     };
     let y = caret.origin.y + caret.size.height / 2;
     nearest_position(cx, host, Point2D::new(x, y))
+}
+
+/// Whether the text at `node` is right to left: the `direction` of the element it is in.
+pub(crate) fn is_right_to_left(node: &Node) -> bool {
+    use style::computed_values::direction::T as Direction;
+    node.inclusive_ancestors(ShadowIncluding::No)
+        .find_map(DomRoot::downcast::<crate::dom::Element>)
+        .and_then(|element| element.style())
+        .is_some_and(|style| style.get_inherited_box().direction == Direction::Rtl)
 }
 
 /// The text position nearest to `point` (client coordinates) in `host`.
