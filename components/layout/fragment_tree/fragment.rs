@@ -21,6 +21,7 @@ use servo_url::ServoUrl;
 use style::Zero;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use style::values::generics::font::LineHeight;
 use style_traits::CSSPixel;
 use webrender_api::{FontInstanceKey, ImageKey};
 
@@ -656,14 +657,29 @@ impl TextFragment {
         }
     }
 
+    /// Kroma patch: the space `line-height` adds on each side of this fragment across its line
+    /// (half the leading), so that its line box runs from `-half_leading` to `extent +
+    /// half_leading` across it.
+    fn half_leading(&self, extent: Au) -> Au {
+        let style = self.style();
+        let font = style.get_font();
+        let line_height: Au = match font.line_height {
+            LineHeight::Normal => self.font_metrics.line_gap,
+            LineHeight::Number(number) => (font.font_size.computed_size() * number.0).into(),
+            LineHeight::Length(length) => length.0.into(),
+        };
+        ((line_height - extent) / 2).max(Au::zero())
+    }
+
     /// Whether or not the given point, from this fragment's top left corner, is within the
-    /// block extent of its line (between its top and bottom in horizontal text).
+    /// block extent of its line box (between its top and bottom in horizontal text).
     pub(crate) fn point_is_within_vertical_boundaries(
         &self,
         point_in_fragment: Point2D<Au, CSSPixel>,
     ) -> bool {
         let (_, across, extent) = self.line_coordinates(point_in_fragment);
-        Au::zero() <= across && across <= extent
+        let half_leading = self.half_leading(extent);
+        -half_leading <= across && across <= extent + half_leading
     }
 
     /// Find the distance between for point relative to a [`TextFragment`] for the
@@ -715,9 +731,9 @@ impl TextFragment {
         // Kroma patch: along the line and across it, which in vertical text are y and x.
         let (along, across, extent) = self.line_coordinates(point_in_fragment);
 
-        // If the click was far enough above the top of the fragment (before its block-start
-        // edge), then pick the first index.
-        let max_vertical_offset = extent.scale_by(0.25);
+        // If the click was far enough above the top of the fragment's line box (before its
+        // block-start edge), then pick the first index.
+        let max_vertical_offset = extent.scale_by(0.25) + self.half_leading(extent);
         if across < -max_vertical_offset {
             return Some(self.character_range_in_dom_node.start);
         }
