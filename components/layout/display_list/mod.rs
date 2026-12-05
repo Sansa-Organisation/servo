@@ -1248,7 +1248,8 @@ impl Fragment {
         };
         // Where the alphabetic baseline of the turned text is (x), and the line's central baseline.
         let (alphabetic_x, central_x) = if crate::flow::inline::uses_central_baseline(writing_mode) {
-            let central = from_block_start((metrics.ascent + metrics.descent).scale_by(0.5));
+            // Line layout centres the fragment on the central baseline.
+            let central = from_block_start(metrics.line_gap.scale_by(0.5));
             (central - (metrics.ascent - metrics.descent).scale_by(0.5), central)
         } else {
             // Line layout put the line-over side (where the turned glyphs' tops face) on the block

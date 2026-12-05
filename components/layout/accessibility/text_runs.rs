@@ -12,17 +12,79 @@ use icu_segmenter::{GraphemeClusterSegmenter, WordSegmenter};
 /// line is split into several runs linked as one line.
 const MAX_CHARACTERS_PER_RUN: usize = 255;
 
+/// Which way a field's lines run, and which way they follow each other.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum LineAxis {
+    /// Lines run across the page and follow each other downward.
+    #[default]
+    Horizontal,
+    /// Lines run down (or up) the page and follow each other leftward (`vertical-rl`,
+    /// `sideways-rl`).
+    VerticalRl,
+    /// Lines run down (or up) the page and follow each other rightward (`vertical-lr`,
+    /// `sideways-lr`).
+    VerticalLr,
+}
+
+impl LineAxis {
+    pub(super) fn is_vertical(self) -> bool {
+        self != LineAxis::Horizontal
+    }
+
+    /// Where `rect` starts and ends along the lines: x in horizontal text, y in vertical text.
+    pub(super) fn along(self, rect: &Rect) -> (f64, f64) {
+        if self.is_vertical() {
+            (rect.y0, rect.y1)
+        } else {
+            (rect.x0, rect.x1)
+        }
+    }
+
+    /// Where `rect` starts and ends across the lines.
+    pub(super) fn across(self, rect: &Rect) -> (f64, f64) {
+        if self.is_vertical() {
+            (rect.x0, rect.x1)
+        } else {
+            (rect.y0, rect.y1)
+        }
+    }
+
+    /// The rectangle spanning `along` and `across`.
+    fn rect(self, along: (f64, f64), across: (f64, f64)) -> Rect {
+        if self.is_vertical() {
+            Rect::new(across.0, along.0, across.1, along.1)
+        } else {
+            Rect::new(along.0, across.0, along.1, across.1)
+        }
+    }
+
+    /// The direction of a run whose characters go from its min edge along the lines (left, or
+    /// top in vertical text), or from its max edge when `from_max`.
+    fn direction(self, from_max: bool) -> TextDirection {
+        match (self.is_vertical(), from_max) {
+            (false, false) => TextDirection::LeftToRight,
+            (false, true) => TextDirection::RightToLeft,
+            (true, false) => TextDirection::TopToBottom,
+            (true, true) => TextDirection::BottomToTop,
+        }
+    }
+}
+
 /// Where a text field's characters are laid out, from its text fragments: in CSS pixels relative to
-/// the document origin, like the field's bounds. Only for horizontal fields.
+/// the document origin, like the field's bounds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct FieldTextGeometry {
-    /// The field's lines as laid out, top to bottom, soft-wrapped lines included.
+    /// The field's lines as laid out, in the order they follow each other (top to bottom, or right
+    /// to left in `vertical-rl`), soft-wrapped lines included.
     pub(super) lines: Vec<Rect>,
     /// For each Unicode scalar value of the field's text, where it is (`None` if it has no glyph,
     /// like a hard line break).
     pub(super) characters: Vec<Option<CharacterGeometry>>,
-    /// Whether the field's base direction is right to left: its lines start at their right edge.
+    /// Whether the field's lines start at their max edge along the lines: the right one in
+    /// right-to-left text, the bottom one in vertical lines running up the page.
     pub(super) rtl: bool,
+    /// Which way its lines run.
+    pub(super) axis: LineAxis,
 }
 
 /// Where one character of a field is laid out.
@@ -30,11 +92,12 @@ pub(super) struct FieldTextGeometry {
 pub(super) struct CharacterGeometry {
     /// Its line, an index into [`FieldTextGeometry::lines`].
     pub(super) line: usize,
-    /// Where it starts, from the document's left edge.
-    pub(super) x: f64,
+    /// Where it starts along its line: from the document's left edge, or its top edge in vertical
+    /// text (its min edge, whichever way it reads).
+    pub(super) start: f64,
     /// Its advance.
     pub(super) width: f64,
-    /// Whether it is in a right-to-left part of its line (bidi resolved).
+    /// Whether it reads from its line's max edge (right to left, or upward in vertical text).
     pub(super) rtl: bool,
 }
 
@@ -133,17 +196,19 @@ pub(super) fn field_text_runs(
             let Some(line) = line.and_then(|line| line_rect(geometry, line))
         {
             // The run spans its characters on its line; an empty one sits at the line's start. Its
-            // character positions are from its start edge: the right one if it is right to left.
+            // character positions are from its start edge: the right one if it is right to left
+            // (the top or bottom one in vertical text).
+            let axis = geometry.axis;
             let rtl = rtl.unwrap_or(geometry.rtl);
-            let start_edge = if rtl { line.x1 } else { line.x0 };
+            let (line_min, line_max) = axis.along(&line);
+            let start_edge = if rtl { line_max } else { line_min };
             let left = boxes.iter().map(|&(x, _)| x).reduce(f64::min).unwrap_or(start_edge);
             let right = boxes.iter().map(|&(x, width)| x + width).fold(left, f64::max);
-            node.set_bounds(Rect::new(left, line.y0, right, line.y1));
+            node.set_bounds(axis.rect((left, right), axis.across(&line)));
+            node.set_text_direction(axis.direction(rtl));
             let positions: Vec<f32> = if rtl {
-                node.set_text_direction(TextDirection::RightToLeft);
                 boxes.iter().map(|&(x, width)| (right - (x + width)) as f32).collect()
             } else {
-                node.set_text_direction(TextDirection::LeftToRight);
                 boxes.iter().map(|&(x, _)| (x - left) as f32).collect()
             };
             node.set_character_positions(positions);
@@ -176,8 +241,8 @@ pub(super) fn field_text_runs(
             let (Some(geometry), Some(line)) = (geometry, run_line)
         {
             placed = Some(line_rect(geometry, line).map(|rect| {
-                let start_edge = if geometry.rtl { rect.x1 } else { rect.x0 };
-                (line, start_edge, 0.0, None)
+                let (min, max) = geometry.axis.along(&rect);
+                (line, if geometry.rtl { max } else { min }, 0.0, None)
             }));
         }
         let line = placed.flatten().map(|(line, ..)| line);
@@ -248,8 +313,8 @@ pub(super) fn field_text_runs(
     (runs, selection)
 }
 
-/// Where the character made of the scalar values `scalars` is: (line, x, width, whether it is
-/// right to left). Its glyphs are on the line of its first one; a character without any (a hard
+/// Where the character made of the scalar values `scalars` is: (line, start along the line, width,
+/// whether it reads from the line's max edge). Its glyphs are on the line of its first one; a character without any (a hard
 /// line break) sits where the previous one ended, with no width and no direction of its own.
 fn place_character(
     geometry: &FieldTextGeometry,
@@ -259,9 +324,9 @@ fn place_character(
     let mut placed: Option<(usize, f64, f64, bool)> = None;
     for character in geometry.characters.get(scalars).into_iter().flatten().flatten() {
         placed = Some(match placed {
-            None => (character.line, character.x, character.x + character.width, character.rtl),
+            None => (character.line, character.start, character.start + character.width, character.rtl),
             Some((line, left, right, rtl)) if line == character.line => {
-                (line, left.min(character.x), right.max(character.x + character.width), rtl)
+                (line, left.min(character.start), right.max(character.start + character.width), rtl)
             },
             Some(placed) => placed,
         });
@@ -270,24 +335,33 @@ fn place_character(
         Some((line, left, right, rtl)) => Some((line, left, right - left, Some(rtl))),
         None => {
             let (line, x) = previous_end.or_else(|| {
-                let first = geometry.lines.first()?;
-                Some((0, if geometry.rtl { first.x1 } else { first.x0 }))
+                let (min, max) = geometry.axis.along(geometry.lines.first()?);
+                Some((0, if geometry.rtl { max } else { min }))
             })?;
             Some((line, x, 0.0, None))
         },
     }
 }
 
-/// The rectangle of line `line`. One past the last line is a line below it, where the caret goes
-/// after a final hard line break when layout hasn't placed it.
+/// The rectangle of line `line`. One past the last line is a line after it (below it, or beside
+/// it in vertical text), where the caret goes after a final hard line break when layout hasn't
+/// placed it.
 fn line_rect(geometry: &FieldTextGeometry, line: usize) -> Option<Rect> {
     if let Some(rect) = geometry.lines.get(line) {
         return Some(*rect);
     }
     let last = geometry.lines.last().filter(|_| line == geometry.lines.len())?;
     let first = geometry.lines.first().unwrap_or(last);
-    let start_edge = if geometry.rtl { first.x1 } else { first.x0 };
-    Some(Rect::new(start_edge, last.y1, start_edge, last.y1 + last.height()))
+    let axis = geometry.axis;
+    let (min, max) = axis.along(first);
+    let start_edge = if geometry.rtl { max } else { min };
+    let (across_min, across_max) = axis.across(last);
+    let thickness = across_max - across_min;
+    let across = match axis {
+        LineAxis::VerticalRl => (across_min - thickness, across_min),
+        LineAxis::Horizontal | LineAxis::VerticalLr => (across_max, across_max + thickness),
+    };
+    Some(axis.rect((start_edge, start_edge), across))
 }
 
 /// A selection from assistive technology, in positions in a field's text runs, as UTF-16 offsets
@@ -401,11 +475,11 @@ mod tests {
                 continue;
             }
             let x = 100.0 + 10.0 * column as f64;
-            characters.push(Some(CharacterGeometry { line, x, width: 10.0, rtl: false }));
+            characters.push(Some(CharacterGeometry { line, start: x, width: 10.0, rtl: false }));
             lines[line].x1 = x + 10.0;
             column += 1;
         }
-        FieldTextGeometry { lines, characters, rtl: false }
+        FieldTextGeometry { lines, characters, rtl: false, axis: LineAxis::Horizontal }
     }
 
     #[test]
@@ -414,7 +488,7 @@ mod tests {
         // "אב cd" in a right-to-left field from x 100 to 150: א at the right edge, then ב and the
         // space leftwards, and "cd" left to right at the left end.
         let line = Rect::new(100.0, 50.0, 150.0, 70.0);
-        let character = |x: f64, rtl: bool| Some(CharacterGeometry { line: 0, x, width: 10.0, rtl });
+        let character = |x: f64, rtl: bool| Some(CharacterGeometry { line: 0, start: x, width: 10.0, rtl });
         let geometry = FieldTextGeometry {
             lines: vec![line],
             characters: vec![
@@ -425,6 +499,7 @@ mod tests {
                 character(110.0, false),
             ],
             rtl: true,
+            axis: LineAxis::Horizontal,
         };
         let (runs, selection) = field_text_runs(field, "אב cd", false, Some((1, 1)), Some(&geometry));
         assert_eq!(runs.len(), 2);
@@ -448,6 +523,7 @@ mod tests {
             lines: vec![line],
             characters: vec![character(140.0, true), character(130.0, true), None],
             rtl: true,
+            axis: LineAxis::Horizontal,
         };
         let (runs, _) = field_text_runs(field, "אב\n", true, None, Some(&geometry));
         assert_eq!(runs.len(), 2);
@@ -455,6 +531,59 @@ mod tests {
         assert_eq!(runs[0].node.character_positions().unwrap(), &[0.0, 10.0, 20.0]);
         assert_eq!(runs[1].node.bounds(), Some(Rect::new(150.0, 70.0, 150.0, 90.0)));
         assert_eq!(runs[1].node.text_direction(), Some(TextDirection::RightToLeft));
+    }
+
+    #[test]
+    fn vertical_lines() {
+        let field = NodeId(13);
+        // "一二\n三" in `vertical-rl`: columns 20 px wide from x 150 leftward, characters 20 px
+        // tall from y 50 downward; the line break has no glyph.
+        let column = |index: usize| {
+            let x = 150.0 - 20.0 * (index + 1) as f64;
+            Rect::new(x, 50.0, x + 20.0, 90.0)
+        };
+        let character =
+            |line: usize, y: f64| Some(CharacterGeometry { line, start: y, width: 20.0, rtl: false });
+        let geometry = FieldTextGeometry {
+            lines: vec![column(0), column(1)],
+            characters: vec![character(0, 50.0), character(0, 70.0), None, character(1, 50.0)],
+            rtl: false,
+            axis: LineAxis::VerticalRl,
+        };
+        let (runs, _) = field_text_runs(field, "一二\n三", true, None, Some(&geometry));
+        assert_eq!(runs.len(), 2);
+        let (first, second) = (&runs[0].node, &runs[1].node);
+        assert_eq!(first.text_direction(), Some(TextDirection::TopToBottom));
+        // The line break sits at the end of its column, with no height.
+        assert_eq!(first.bounds(), Some(Rect::new(130.0, 50.0, 150.0, 90.0)));
+        assert_eq!(first.character_positions().unwrap(), &[0.0, 20.0, 40.0]);
+        assert_eq!(first.character_widths().unwrap(), &[20.0, 20.0, 0.0]);
+        assert_eq!(second.bounds(), Some(Rect::new(110.0, 50.0, 130.0, 70.0)));
+
+        // After a final line break, the empty last line is the next column to the left.
+        let geometry = FieldTextGeometry {
+            lines: vec![column(0)],
+            characters: vec![character(0, 50.0), None],
+            rtl: false,
+            axis: LineAxis::VerticalRl,
+        };
+        let (runs, _) = field_text_runs(field, "一\n", true, None, Some(&geometry));
+        assert_eq!(runs[1].node.bounds(), Some(Rect::new(110.0, 50.0, 130.0, 50.0)));
+
+        // `sideways-lr`: lines run up the page from y 90, so positions are from the bottom.
+        let character =
+            |y: f64| Some(CharacterGeometry { line: 0, start: y, width: 10.0, rtl: true });
+        let geometry = FieldTextGeometry {
+            lines: vec![Rect::new(100.0, 50.0, 120.0, 90.0)],
+            characters: vec![character(80.0), character(70.0)],
+            rtl: true,
+            axis: LineAxis::VerticalLr,
+        };
+        let (runs, _) = field_text_runs(field, "ab", false, None, Some(&geometry));
+        let node = &runs[0].node;
+        assert_eq!(node.text_direction(), Some(TextDirection::BottomToTop));
+        assert_eq!(node.bounds(), Some(Rect::new(100.0, 70.0, 120.0, 90.0)));
+        assert_eq!(node.character_positions().unwrap(), &[0.0, 10.0]);
     }
 
     #[test]

@@ -26,8 +26,10 @@ use style::values::specified::box_::DisplayOutside;
 use web_atoms::local_name;
 
 use super::AccessibilityContext;
-use super::text_geometry::{character_boxes, fragment_rect, line_of, top_to_bottom};
-use super::text_runs::{CharacterGeometry, FieldTextGeometry};
+use super::text_geometry::{
+    character_boxes, fragment_rect, in_line_order, line_axis, line_of, reads_from_max_edge,
+};
+use super::text_runs::{CharacterGeometry, FieldTextGeometry, LineAxis};
 use crate::dom::NodeExt;
 use crate::flow::inline::text_run::SharedTextRunData;
 use crate::fragment_tree::{CumulativeContentRectCalculation, Fragment, TextFragment};
@@ -41,7 +43,7 @@ pub(super) type HostPosition = (u32, u32);
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct EditableText {
     pub(super) text: String,
-    /// Where its characters are laid out (`None` unless horizontal and left-to-right).
+    /// Where its characters are laid out (`None` if it has no text).
     pub(super) geometry: Option<FieldTextGeometry>,
     /// The selection's anchor and focus, in Unicode scalar values of `text`, when the document's
     /// selection is in the host.
@@ -75,8 +77,9 @@ struct HostLayout {
     lines: Vec<Rect>,
     characters: FxHashMap<(*const SharedTextRunData, usize), (usize, f64, f64, bool)>,
     empty_lines: Vec<OpaqueNode>,
-    horizontal: bool,
-    /// Whether the host's base direction is right to left.
+    /// Which way the host's lines run.
+    axis: LineAxis,
+    /// Whether the host's lines start at their max edge (right to left, or up the page).
     rtl: bool,
 }
 
@@ -124,7 +127,7 @@ pub(super) fn editable_text(host: &ServoLayoutNode<'_>, context: &AccessibilityC
             PieceKind::Text(rendered, end) => {
                 for &(character, offset, placed) in rendered {
                     text.push(character);
-                    characters.push(placed.map(|(line, x, width, rtl)| CharacterGeometry { line, x, width, rtl }));
+                    characters.push(placed.map(|(line, start, width, rtl)| CharacterGeometry { line, start, width, rtl }));
                     positions.push((piece.node, offset));
                 }
                 end_of_previous = (piece.node, *end);
@@ -134,14 +137,15 @@ pub(super) fn editable_text(host: &ServoLayoutNode<'_>, context: &AccessibilityC
     }
     positions.push(end_of_previous);
 
-    let (lines, rank) = top_to_bottom(layout.lines);
+    let (lines, rank) = in_line_order(layout.lines, layout.axis);
     for character in characters.iter_mut().flatten() {
         character.line = rank[character.line];
     }
-    let geometry = (layout.horizontal && !text.is_empty()).then_some(FieldTextGeometry {
+    let geometry = (!text.is_empty()).then_some(FieldTextGeometry {
         lines,
         characters,
         rtl: layout.rtl,
+        axis: layout.axis,
     });
 
     let selection = host.accessibility_document_selection().and_then(|(anchor, focus)| {
@@ -232,7 +236,8 @@ fn collect_pieces(
 }
 
 /// A text node's rendered characters: those white space processing keeps and a line shows. Each
-/// with its UTF-16 offset in the node and where it is (line, x, width), if it has a glyph.
+/// with its UTF-16 offset in the node and where it is (line, start along it, width, whether it reads
+/// from its max edge), if it has a glyph.
 fn rendered_characters(
     content: &str,
     run_data: &Arc<SharedTextRunData>,
@@ -298,17 +303,14 @@ fn place_of(
 fn host_layout(host: &ServoLayoutNode<'_>, context: &AccessibilityContext) -> Option<HostLayout> {
     let fragments = host.fragments_for_pseudo(None);
     let mut texts: Vec<(Arc<TextFragment>, PhysicalRect<Au>)> = Vec::new();
-    let mut horizontal = true;
-    let mut rtl = None;
+    let mut axis = None;
     let mut laid_out = false;
     for fragment in &fragments {
         let Some(box_fragment) = fragment.retrieve_box_fragment() else {
             continue;
         };
         laid_out = true;
-        let writing_mode = box_fragment.style().writing_mode;
-        horizontal &= writing_mode.is_horizontal();
-        rtl.get_or_insert(!writing_mode.is_bidi_ltr());
+        axis.get_or_insert(line_axis(box_fragment.style().writing_mode));
         // Child fragments are positioned relative to their parent's content box (a positioning
         // fragment's own rectangle); start from where the host's parent content box is.
         let calculation: CumulativeContentRectCalculation = context.layout_thread.into();
@@ -330,12 +332,13 @@ fn host_layout(host: &ServoLayoutNode<'_>, context: &AccessibilityContext) -> Op
         return None;
     }
 
+    let (axis, rtl) = axis.unwrap_or_default();
     let mut lines: Vec<Rect> = Vec::new();
     let mut characters = FxHashMap::default();
     let mut empty_lines = Vec::new();
     for (text, rect) in &texts {
         let rect = fragment_rect(rect);
-        let line = line_of(&mut lines, rect);
+        let line = line_of(&mut lines, rect, axis);
         if text.is_empty_for_text_cursor {
             // A caret placeholder for an empty line ending in a `<br>` is tagged with the `<br>`.
             if let Some(tag) = text.base.tag.as_ref() {
@@ -344,15 +347,18 @@ fn host_layout(host: &ServoLayoutNode<'_>, context: &AccessibilityContext) -> Op
             continue;
         }
         let pointer = Arc::as_ptr(&text.run_data);
-        for (index, x, width) in character_boxes(text, rect.x0) {
-            characters.insert((pointer, index), (line, x, width, text.is_rtl));
+        for (index, start, width) in character_boxes(text, rect) {
+            characters.insert(
+                (pointer, index),
+                (line, start, width, reads_from_max_edge(text)),
+            );
         }
     }
     Some(HostLayout {
         lines,
         characters,
         empty_lines,
-        horizontal,
-        rtl: rtl.unwrap_or(false),
+        axis,
+        rtl,
     })
 }

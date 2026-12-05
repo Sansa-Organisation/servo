@@ -719,12 +719,20 @@ impl LineItemLayout<'_, '_> {
         // inline box's strut), but for children of the inline formatting context root or for
         // fallback fonts that use baseline relative alignment, it might be different.
         let font_metrics = text_item.info.font_info.font.metrics();
-        let line_metrics =
-            super::line_font_metrics(font_metrics, self.containing_block().style.writing_mode);
+        let writing_mode = self.containing_block().style.writing_mode;
+        let line_metrics = super::line_font_metrics(font_metrics, writing_mode);
+        // Kroma patch: on the central baseline (upright vertical text), the fragment (as thick as
+        // the font's line gap) is centred on the baseline, as its glyphs are, rather than
+        // starting an ascent before it.
+        let above_baseline = if super::uses_central_baseline(writing_mode) {
+            font_metrics.line_gap.scale_by(0.5)
+        } else {
+            line_metrics.ascent
+        };
         let start_corner = LogicalVec2 {
             inline: self.current_state.inline_advance,
             block: self.current_state.baseline_offset -
-                line_metrics.ascent -
+                above_baseline -
                 self.current_state.parent_offset.block,
         };
         let content_rect = LogicalRect {
