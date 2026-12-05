@@ -18,6 +18,8 @@ use style::properties::ComputedValues;
 use style::properties::longhands::backface_visibility::computed_value::T as BackfaceVisiblity;
 use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
 use style::properties::longhands::column_span::computed_value::T as ColumnSpan;
+use style::properties::longhands::flex_direction::computed_value::T as FlexDirection;
+use style::properties::longhands::flex_wrap::computed_value::T as FlexWrap;
 use style::properties::style_structs::Border;
 use style::servo::selector_parser::PseudoElement;
 use style::values::CSSFloat;
@@ -1144,15 +1146,42 @@ impl ComputedValuesExt for ComputedValues {
 
     // <https://drafts.csswg.org/cssom-view/#overflow-directions>
     fn overflow_direction(&self) -> OverflowDirection {
-        let inline_end_direction = self.writing_mode.inline_end_physical_side();
-        let block_end_direction = self.writing_mode.block_end_physical_side();
+        let mut inline_end_direction = self.writing_mode.inline_end_physical_side();
+        let mut block_end_direction = self.writing_mode.block_end_physical_side();
+
+        // Kroma patch: a flex container's scroll origin is at its main-start and cross-start
+        // corner, so a reversed main axis (`row-reverse`, `column-reverse`) or cross axis
+        // (`wrap-reverse`) overflows the other way, to negative scroll offsets.
+        // <https://drafts.csswg.org/css-flexbox-1/#flex-direction-property>
+        if self.get_box().display.inside() == stylo::DisplayInside::Flex {
+            let position = self.get_position();
+            let is_row = matches!(
+                position.flex_direction,
+                FlexDirection::Row | FlexDirection::RowReverse
+            );
+            let main_reversed = matches!(
+                position.flex_direction,
+                FlexDirection::RowReverse | FlexDirection::ColumnReverse
+            );
+            let cross_reversed = position.flex_wrap.contains(FlexWrap::WRAP_REVERSE);
+            let (inline_reversed, block_reversed) = if is_row {
+                (main_reversed, cross_reversed)
+            } else {
+                (cross_reversed, main_reversed)
+            };
+            if inline_reversed {
+                inline_end_direction = self.writing_mode.inline_start_physical_side();
+            }
+            if block_reversed {
+                block_end_direction = self.writing_mode.block_start_physical_side();
+            }
+        }
 
         let rightward = inline_end_direction == PhysicalSide::Right ||
             block_end_direction == PhysicalSide::Right;
         let downward = inline_end_direction == PhysicalSide::Bottom ||
             block_end_direction == PhysicalSide::Bottom;
 
-        // TODO(stevennovaryo): We should consider the flex-container's CSS (e.g. flow-direction: column-reverse).
         OverflowDirection {
             rightward,
             downward,

@@ -11,10 +11,12 @@ use layout_api::{AxesOverflow, ScrollContainerQueryFlags};
 use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
+use style::logical_geometry::{PhysicalSide, WritingMode};
 use style::values::computed::Overflow;
 use style_traits::CSSPixel;
 use webrender_api::units::{LayoutSize, LayoutVector2D};
 
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::types::{Document, Element};
@@ -76,6 +78,16 @@ impl ScrollAxisState {
             position,
             requirement: ScrollRequirement::Always,
         }
+    }
+
+    /// Kroma patch: swap "start" and "end", for an axis whose start edge is its right or bottom.
+    fn reversed_if(self, reversed: bool) -> Self {
+        let position = match self.position {
+            ScrollLogicalPosition::Start if reversed => ScrollLogicalPosition::End,
+            ScrollLogicalPosition::End if reversed => ScrollLogicalPosition::Start,
+            position => position,
+        };
+        Self { position, ..self }
     }
 }
 
@@ -181,6 +193,22 @@ impl ScrollingBox {
         }
     }
 
+    /// Kroma patch: the scrolling box's writing mode, which says along which physical axis
+    /// `scrollIntoView`'s `block` and `inline` positions apply, and which edge is "start". The
+    /// viewport has the document's principal writing mode: the body's, else the root's.
+    fn writing_mode(&self) -> WritingMode {
+        let element = match &self.target {
+            ScrollingBoxSource::Element(element) => Some(element.clone()),
+            ScrollingBoxSource::Viewport(document) => document
+                .GetBody()
+                .map(DomRoot::upcast::<Element>)
+                .or_else(|| document.GetDocumentElement()),
+        };
+        element
+            .and_then(|element| element.style())
+            .map_or(WritingMode::empty(), |style| style.writing_mode)
+    }
+
     pub(crate) fn can_keyboard_scroll_in_axis(&self, no_gc: &NoGC, axis: ScrollingBoxAxis) -> bool {
         let overflow = match axis {
             ScrollingBoxAxis::X => self.overflow.x,
@@ -216,7 +244,27 @@ impl ScrollingBox {
         // The rest of the steps diverge from the specification here, but essentially try
         // to follow it using our own geometry types.
         //
-        // TODO: This makes the code below wrong for the purposes of writing modes.
+        // Kroma patch: `block` and `inline` apply along the scrolling box's block and inline
+        // axes, and "start" is its block-start or inline-start edge: the right edge in
+        // `vertical-rl` (block) and `direction: rtl` (inline), the bottom in `sideways-lr`.
+        let writing_mode = self.writing_mode();
+        let (x_state, x_start, y_state, y_start) = if writing_mode.is_vertical() {
+            (
+                block,
+                writing_mode.block_start_physical_side(),
+                inline,
+                writing_mode.inline_start_physical_side(),
+            )
+        } else {
+            (
+                inline,
+                writing_mode.inline_start_physical_side(),
+                block,
+                writing_mode.block_start_physical_side(),
+            )
+        };
+        let x_state = x_state.reversed_if(x_start == PhysicalSide::Right);
+        let y_state = y_state.reversed_if(y_start == PhysicalSide::Bottom);
         let (adjusted_element_top_left, adjusted_element_bottom_right) = match self.target() {
             ScrollingBoxSource::Viewport(_) => (target_top_left, target_bottom_right),
             ScrollingBoxSource::Element(scrolling_element) => {
@@ -237,14 +285,14 @@ impl ScrollingBox {
         let current_scroll_position = self.scroll_position();
         Vector2D::new(
             Self::calculate_scroll_position_one_axis(
-                inline,
+                x_state,
                 adjusted_element_top_left.x,
                 adjusted_element_bottom_right.x,
                 size.width,
                 current_scroll_position.x,
             ),
             Self::calculate_scroll_position_one_axis(
-                block,
+                y_state,
                 adjusted_element_top_left.y,
                 adjusted_element_bottom_right.y,
                 size.height,

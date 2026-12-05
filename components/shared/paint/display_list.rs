@@ -276,14 +276,15 @@ impl ScrollableNodeInfo {
         }
 
         let scrollable_size = self.scrollable_size();
+        let (min, max) = self.offset_range();
         let original_layer_scroll_offset = self.offset;
 
         if scrollable_size.width > 0. && self.scroll_sensitivity.x.contains(context) {
-            self.offset.x = new_offset.x.clamp(0.0, scrollable_size.width);
+            self.offset.x = new_offset.x.clamp(min.x, max.x);
         }
 
         if scrollable_size.height > 0. && self.scroll_sensitivity.y.contains(context) {
-            self.offset.y = new_offset.y.clamp(0.0, scrollable_size.height);
+            self.offset.y = new_offset.y.clamp(min.y, max.y);
         }
 
         if self.offset != original_layer_scroll_offset {
@@ -308,17 +309,18 @@ impl ScrollableNodeInfo {
         let delta = match scroll_location {
             ScrollLocation::Delta(delta) => delta,
             ScrollLocation::Start => {
-                if self.offset.y.round() <= 0.0 {
+                let start_pos = self.offset_range().0.y;
+                if self.offset.y.round() <= start_pos {
                     // Nothing to do on this layer.
                     return None;
                 }
 
-                self.offset.y = 0.0;
+                self.offset.y = start_pos;
                 self.offset_changed.set(true);
                 return Some(self.offset);
             },
             ScrollLocation::End => {
-                let end_pos = self.scrollable_size().height;
+                let end_pos = self.offset_range().1.y;
                 if self.offset.y.round() >= end_pos {
                     // Nothing to do on this layer.
                     return None;
@@ -337,6 +339,20 @@ impl ScrollableNodeInfo {
 impl ScrollableNodeInfo {
     fn scrollable_size(&self) -> LayoutSize {
         self.content_rect.size() - self.clip_rect.size()
+    }
+
+    /// The smallest and largest offsets: from the content's left and top edges to its right and
+    /// bottom edges reaching the clip rectangle's. Offset zero is the scroll origin, so with
+    /// leftward or upward overflow (`direction: rtl`, `writing-mode: vertical-rl`), where the
+    /// content extends left of or above the clip rectangle, offsets are negative.
+    /// <https://drafts.csswg.org/cssom-view/#scrolling-area-origin>
+    pub fn offset_range(&self) -> (LayoutVector2D, LayoutVector2D) {
+        let min = self.content_rect.min - self.clip_rect.min;
+        let max = self.content_rect.max - self.clip_rect.max;
+        (
+            LayoutVector2D::new(min.x.min(0.0), min.y.min(0.0)),
+            LayoutVector2D::new(max.x.max(0.0), max.y.max(0.0)),
+        )
     }
 }
 
@@ -1096,9 +1112,13 @@ pub struct PaintDisplayListInfo {
 impl PaintDisplayListInfo {
     /// Create a new PaintDisplayListInfo with the root reference frame
     /// and scroll frame already added to the scroll tree.
+    ///
+    /// Kroma patch: takes the viewport's scrolling area as a rectangle, not a size, as its origin
+    /// is left of or above the viewport's with leftward or upward overflow (`direction: rtl`,
+    /// `writing-mode: vertical-rl`), which scroll to negative offsets.
     pub fn new(
         viewport_details: ViewportDetails,
-        content_size: LayoutSize,
+        content_rect: LayoutRect,
         pipeline_id: PipelineId,
         epoch: Epoch,
         viewport_scroll_sensitivity: AxesScrollSensitivity,
@@ -1119,7 +1139,7 @@ impl PaintDisplayListInfo {
             Some(root_reference_frame_id),
             SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
                 external_id: ExternalScrollId(0, pipeline_id),
-                content_rect: LayoutRect::from_origin_and_size(LayoutPoint::zero(), content_size),
+                content_rect,
                 clip_rect: LayoutRect::from_origin_and_size(
                     LayoutPoint::zero(),
                     viewport_details.layout_size(),
@@ -1135,7 +1155,7 @@ impl PaintDisplayListInfo {
         PaintDisplayListInfo {
             pipeline_id,
             viewport_details,
-            content_size,
+            content_size: content_rect.size(),
             epoch,
             scroll_tree,
             root_reference_frame_id,

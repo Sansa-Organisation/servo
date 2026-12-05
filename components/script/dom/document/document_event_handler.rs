@@ -2472,12 +2472,17 @@ impl DocumentEventHandler {
             let current_scroll_offset = scrolling_box.scroll_position();
             (
                 current_scroll_offset,
+                // Kroma patch: Home and End scroll past either end and let the scroll be
+                // clamped, as the top isn't offset zero with upward overflow (where offsets are
+                // negative, as in `flex-direction: column-reverse`).
                 match scroll {
-                    KeyboardScroll::Home => Vector2D::new(0.0, -current_scroll_offset.y),
+                    KeyboardScroll::Home => Vector2D::new(
+                        0.0,
+                        -current_scroll_offset.y - scrolling_box.content_size().height,
+                    ),
                     KeyboardScroll::End => Vector2D::new(
                         0.0,
-                        -current_scroll_offset.y + scrolling_box.content_size().height -
-                            scrolling_box.size(cx.no_gc()).height,
+                        -current_scroll_offset.y + scrolling_box.content_size().height,
                     ),
                     KeyboardScroll::PageDown => Vector2D::new(
                         0.0,

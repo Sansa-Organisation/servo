@@ -1867,7 +1867,7 @@ impl LayoutThread {
         // Send empty display list.
         let paint_info = PaintDisplayListInfo::new(
             reflow_request.viewport_details,
-            Size2D::zero(),
+            Default::default(),
             self.id.into(),
             reflow_request.epoch,
             AxesScrollSensitivity {

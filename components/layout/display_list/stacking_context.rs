@@ -240,11 +240,9 @@ impl StackingContextTree {
         top_layer: &[OpaqueNode],
     ) -> Self {
         let scrollable_overflow = fragment_tree.scrollable_overflow();
-        let scroll_area = scrollable_overflow.union(&fragment_tree.initial_containing_block);
-        let scroll_area = LayoutSize::from_untyped(Size2D::new(
-            scroll_area.size.width.to_f32_px(),
-            scroll_area.size.height.to_f32_px(),
-        ));
+        let scroll_area = scrollable_overflow
+            .union(&fragment_tree.initial_containing_block)
+            .to_webrender();
 
         let viewport_size = viewport_details.layout_size();
         let paint_info = PaintDisplayListInfo::new(
@@ -1251,7 +1249,11 @@ impl BoxFragmentWithStyle<'_> {
         let scroll_tree_node_id = stacking_context_tree.define_scroll_frame(
             parent_scroll_node_id,
             external_scroll_id,
-            self.scrollable_overflow().to_webrender(),
+            // Kroma patch: in the same coordinates as `scroll_frame_rect`, so the scroll range
+            // (see `ScrollableNodeInfo::offset_range`) includes leftward and upward overflow.
+            self.scrollable_overflow()
+                .translate(containing_block_rect.origin.to_vector())
+                .to_webrender(),
             scroll_frame_rect,
             sensitivity,
             touch_action,

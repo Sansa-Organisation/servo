@@ -3517,7 +3517,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 9. Return the y-coordinate of the scrolling area at the alignment point
         // with the top of the padding edge of the element.
         let point = window.scroll_offset_query(node);
-        point.y.abs() as f64
+        // Kroma patch: offsets are negative for leftward or upward overflow (`direction: rtl`,
+        // `writing-mode: vertical-rl`), as CSSOM View specifies; don't drop the sign.
+        point.y as f64
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
@@ -3631,7 +3633,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 9. Return the x-coordinate of the scrolling area at the alignment point
         // with the left of the padding edge of the element.
         let point = window.scroll_offset_query(node);
-        point.x.abs() as f64
+        // Kroma patch: offsets are negative for leftward or upward overflow (`direction: rtl`,
+        // `writing-mode: vertical-rl`), as CSSOM View specifies; don't drop the sign.
+        point.x as f64
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
