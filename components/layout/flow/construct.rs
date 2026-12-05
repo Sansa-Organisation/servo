@@ -5,6 +5,7 @@
 use layout_api::LayoutNode;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use servo_arc::Arc;
+use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::properties::longhands::list_style_position::computed_value::T as ListStylePosition;
 use style::selector_parser::PseudoElement;
@@ -97,7 +98,11 @@ impl BlockLevelCreator {
         display_inside: DisplayInside,
         contents: Contents,
         propagated_data: PropagatedBoxTreeData,
+        parent_writing_mode: WritingMode,
     ) -> Self {
+        // A box whose writing mode is orthogonal to its parent's establishes an independent
+        // formatting context. <https://drafts.csswg.org/css-writing-modes/#orthogonal-flows>
+        let orthogonal = info.style.writing_mode.is_vertical() != parent_writing_mode.is_vertical();
         match contents {
             Contents::NonReplaced(contents) => match display_inside {
                 DisplayInside::Flow { is_list_item }
@@ -105,7 +110,7 @@ impl BlockLevelCreator {
                     // and whether it's a body or root propagating its `overflow` to the viewport. We have
                     // already checked that the former is not the case.
                     // TODO(#39932): empty flags are wrong when propagating `overflow` to the viewport.
-                    if !info.style.establishes_block_formatting_context(
+                    if !orthogonal && !info.style.establishes_block_formatting_context(
                         FragmentFlags::empty()
                     ) =>
                 {
@@ -602,6 +607,7 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
             display_inside,
             contents,
             propagated_data,
+            self.info.style.writing_mode,
         );
         let job = BlockLevelJob {
             info: info.clone(),

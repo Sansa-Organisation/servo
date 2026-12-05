@@ -422,6 +422,11 @@ impl<'a> ShapingQueue<'a> {
             return false;
         }
 
+        // Upright and sideways text in a vertical line are shaped in different directions.
+        if last.info.upright != text.info.upright {
+            return false;
+        }
+
         // The `FontInfo`s of the batch and the new text need to match exactly to shape
         // together.
         if !Arc::ptr_eq(&last.info.font_info, &text.info.font_info) &&

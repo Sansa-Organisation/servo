@@ -719,10 +719,12 @@ impl LineItemLayout<'_, '_> {
         // inline box's strut), but for children of the inline formatting context root or for
         // fallback fonts that use baseline relative alignment, it might be different.
         let font_metrics = text_item.info.font_info.font.metrics();
+        let line_metrics =
+            super::line_font_metrics(font_metrics, self.containing_block().style.writing_mode);
         let start_corner = LogicalVec2 {
             inline: self.current_state.inline_advance,
             block: self.current_state.baseline_offset -
-                font_metrics.ascent -
+                line_metrics.ascent -
                 self.current_state.parent_offset.block,
         };
         let content_rect = LogicalRect {
@@ -778,6 +780,7 @@ impl LineItemLayout<'_, '_> {
                 is_empty_for_text_cursor: false,
                 visible_advance: None,
                 is_rtl,
+                upright: text_item.info.upright,
             }));
             let rect = LogicalRect {
                 start_corner: LogicalVec2 {
@@ -807,6 +810,7 @@ impl LineItemLayout<'_, '_> {
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
                     visible_advance,
                     is_rtl,
+                    upright: text_item.info.upright,
                 })),
                 content_rect,
             ));

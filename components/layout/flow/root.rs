@@ -9,6 +9,10 @@ use layout_api::{AxesOverflow, LayoutElement, LayoutNode};
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::AxesScrollSensitivity;
 use script::layout_dom::ServoLayoutNode;
+use servo_arc::Arc;
+use style::context::SharedStyleContext;
+use style::logical_geometry::WritingMode;
+use style::properties::ComputedValues;
 use style::values::computed::Overflow;
 use style_traits::CSSPixel;
 
@@ -20,7 +24,7 @@ use crate::flow::float::FloatBox;
 use crate::flow::{BlockContainer, BlockFormattingContext, BlockLevelBox};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::fragment_tree::{FragmentFlags, FragmentTree};
-use crate::geom::{LogicalVec2, PhysicalSize};
+use crate::geom::{PhysicalSize, ToLogical};
 use crate::positioned::{AbsolutelyPositionedBox, PositioningContext};
 use crate::style_ext::Display;
 use crate::{DefiniteContainingBlock, PropagatedBoxTreeData};
@@ -33,6 +37,10 @@ pub struct BoxTree {
 
     /// Whether or not the viewport should be sensitive to scrolling input events in two axes
     pub(crate) viewport_overflow: AxesOverflow,
+
+    /// The root element's writing mode, which the initial containing block takes
+    /// (<https://drafts.csswg.org/css-writing-modes/#principal-flow>).
+    principal_writing_mode: WritingMode,
 }
 
 impl BoxTree {
@@ -44,6 +52,11 @@ impl BoxTree {
         assert!(boxes.len() <= 1);
 
         let viewport_overflow = Self::viewport_overflow(root_element, boxes.first());
+        let principal_writing_mode = boxes
+            .first()
+            .map_or_else(WritingMode::horizontal_tb, |root| {
+                root.borrow().with_base(|base| base.style.writing_mode)
+            });
         let contents = BlockContainer::BlockLevelBoxes(boxes);
         let contains_floats = contents.contains_floats();
         Self {
@@ -55,6 +68,7 @@ impl BoxTree {
             // > If visible is applied to the viewport, it must be interpreted as auto.
             // > If clip is applied to the viewport, it must be interpreted as hidden.
             viewport_overflow: viewport_overflow.to_scrollable(),
+            principal_writing_mode,
         }
     }
 
@@ -117,11 +131,39 @@ impl BoxTree {
     }
 }
 
+/// The root element's style with its used writing mode, which in HTML documents is that of
+/// its first `<body>` child: <https://drafts.csswg.org/css-writing-modes/#principal-flow>.
+pub(crate) fn root_style_with_principal_writing_mode(
+    context: &SharedStyleContext,
+    root_element: ServoLayoutNode<'_>,
+    style: Arc<ComputedValues>,
+) -> Arc<ComputedValues> {
+    let Some(body) = root_element.flat_tree_children().find(|child| {
+        child
+            .as_element()
+            .is_some_and(|element| element.is_body_element_of_html_element_root())
+    }) else {
+        return style;
+    };
+    let writing_mode = body.style(context).writing_mode;
+    if writing_mode == style.writing_mode {
+        return style;
+    }
+    let mut used_style = (*style).clone();
+    used_style.writing_mode = writing_mode;
+    Arc::new(used_style)
+}
+
 fn construct_for_root_element(
     context: &LayoutContext,
     root_element: ServoLayoutNode<'_>,
 ) -> Vec<ArcRefCell<BlockLevelBox>> {
-    let info = NodeAndStyleInfo::new(root_element, root_element.style(&context.style_context));
+    let style = root_style_with_principal_writing_mode(
+        &context.style_context,
+        root_element,
+        root_element.style(&context.style_context),
+    );
+    let info = NodeAndStyleInfo::new(root_element, style);
     let box_style = info.style.get_box();
 
     let display_inside = match Display::from(box_style.display) {
@@ -181,15 +223,23 @@ impl BoxTree {
             .device()
             .default_computed_values_arc();
 
-        // FIXME: use the document’s mode:
+        // The initial containing block takes the root element's writing mode:
         // https://drafts.csswg.org/css-writing-modes/#principal-flow
+        let principal_style;
+        let style = if style.writing_mode == self.principal_writing_mode {
+            style
+        } else {
+            let mut principal = (**style).clone();
+            principal.writing_mode = self.principal_writing_mode;
+            principal_style = servo_arc::Arc::new(principal);
+            &principal_style
+        };
         let physical_containing_block: Rect<Au, CSSPixel> =
             PhysicalSize::from_untyped(viewport).into();
         let initial_containing_block = DefiniteContainingBlock {
-            size: LogicalVec2 {
-                inline: physical_containing_block.size.width,
-                block: physical_containing_block.size.height,
-            },
+            size: physical_containing_block
+                .size
+                .to_logical(self.principal_writing_mode),
             style,
         };
 
@@ -203,6 +253,13 @@ impl BoxTree {
         );
 
         let mut root_fragments = independent_layout.fragments;
+        // Laid out from the left (see `LogicalRect::as_physical`).
+        if self.principal_writing_mode.is_vertical_rl() {
+            crate::fragment_tree::mirror_for_vertical_rl(
+                &root_fragments,
+                physical_containing_block.size.width,
+            );
+        }
 
         // Zero box for `:root { display: none }`, one for the root element otherwise.
         assert!(root_fragments.len() <= 1);

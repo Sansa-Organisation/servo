@@ -276,6 +276,7 @@ unicode-properties = { version = "0.1.4", features = ["emoji"] }
 unicode-script = "0.5"
 unicode-segmentation = "1.13.3"
 unicode_categories = "0.1.1"
+unicode-vo = "0.1"
 url = "2.5"
 urlpattern = "0.3"
 uuid = { version = "1.23.3", features = ["v4", "v5"] }

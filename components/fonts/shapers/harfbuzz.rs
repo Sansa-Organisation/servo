@@ -13,7 +13,7 @@ use euclid::default::Point2D;
 // Eventually we would like the shaper to be pluggable, as many operating systems have their own
 // shapers. For now, however, HarfBuzz is a hard dependency.
 use harfbuzz_sys::{
-    HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS, HB_DIRECTION_LTR, HB_DIRECTION_RTL,
+    HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS, HB_DIRECTION_LTR, HB_DIRECTION_RTL, HB_DIRECTION_TTB,
     HB_MEMORY_MODE_READONLY, HB_OT_LAYOUT_BASELINE_TAG_HANGING,
     HB_OT_LAYOUT_BASELINE_TAG_IDEO_EMBOX_BOTTOM_OR_LEFT, HB_OT_LAYOUT_BASELINE_TAG_ROMAN,
     hb_blob_create, hb_blob_t, hb_bool_t, hb_buffer_add_utf8, hb_buffer_create, hb_buffer_destroy,
@@ -44,6 +44,8 @@ pub(crate) struct HarfbuzzGlyphShapingResult {
     buffer: *mut hb_buffer_t,
     glyph_infos: *mut hb_glyph_info_t,
     pos_infos: *mut hb_glyph_position_t,
+    /// Shaped top to bottom (see [`ShapingFlags::VERTICAL_UPRIGHT_FLAG`]).
+    vertical: bool,
 }
 
 impl HarfbuzzGlyphShapingResult {
@@ -54,7 +56,7 @@ impl HarfbuzzGlyphShapingResult {
     /// - Passing an invalid buffer pointer to this function results in undefined behavior.
     /// - This function takes ownership of the buffer and the ShapedGlyphData destroys the buffer when dropped
     ///   so the pointer must an owned pointer and must not be used after being passed to this function
-    unsafe fn new(buffer: *mut hb_buffer_t) -> HarfbuzzGlyphShapingResult {
+    unsafe fn new(buffer: *mut hb_buffer_t, vertical: bool) -> HarfbuzzGlyphShapingResult {
         let mut glyph_count = 0;
         let glyph_infos = unsafe { hb_buffer_get_glyph_infos(buffer, &mut glyph_count) };
         assert!(!glyph_infos.is_null());
@@ -68,6 +70,7 @@ impl HarfbuzzGlyphShapingResult {
             buffer,
             glyph_infos,
             pos_infos,
+            vertical,
         }
     }
 }
@@ -110,6 +113,18 @@ impl<'a> Iterator for ShapedGlyphIterator<'a> {
             let y_offset = Au::from_f64_px(y_offset);
             let x_advance = Au::from_f64_px(x_advance);
             let y_advance = Au::from_f64_px(y_advance);
+
+            if self.shaped_glyph_data.vertical {
+                // HarfBuzz's y axis points up and a top-to-bottom advance is negative; its offsets
+                // move the glyph's horizontal origin from the pen on the vertical origin line.
+                self.current_glyph_offset += 1;
+                return Some(ShapedGlyph {
+                    glyph_id: (*glyph_info_i).codepoint as GlyphId,
+                    string_byte_offset: (*glyph_info_i).cluster as usize,
+                    advance: -y_advance,
+                    offset: Some(Point2D::new(x_offset, -y_offset)),
+                });
+            }
 
             let offset = if x_offset.is_zero() && y_offset.is_zero() && y_advance.is_zero() {
                 None
@@ -258,9 +273,12 @@ impl Shaper {
         unsafe {
             let hb_buffer: *mut hb_buffer_t = hb_buffer_create();
             hb_buffer_set_cluster_level(hb_buffer, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
+            let vertical = options.flags.contains(ShapingFlags::VERTICAL_UPRIGHT_FLAG);
             hb_buffer_set_direction(
                 hb_buffer,
-                if options.flags.contains(ShapingFlags::RTL_FLAG) {
+                if vertical {
+                    HB_DIRECTION_TTB
+                } else if options.flags.contains(ShapingFlags::RTL_FLAG) {
                     HB_DIRECTION_RTL
                 } else {
                     HB_DIRECTION_LTR
@@ -302,7 +320,7 @@ impl Shaper {
                 features.len() as u32,
             );
 
-            HarfbuzzGlyphShapingResult::new(hb_buffer)
+            HarfbuzzGlyphShapingResult::new(hb_buffer, vertical)
         }
     }
 

@@ -154,6 +154,28 @@ pub(crate) struct BoxFragment {
     pub spatial_tree_node: AtomicOptionScrollTreeNodeId,
 }
 
+/// Place the contents of a `vertical-rl` box, laid out from the left (see
+/// `LogicalRect::as_physical`), from the right of its content box, now that its width is known:
+/// each child is mirrored across the box, and so are the children of anonymous positioning
+/// fragments (line boxes and alignment wrappers), which were laid out in the same writing mode.
+/// Absolutely positioned boxes are added later and placed from the right as they are laid out.
+pub(crate) fn mirror_for_vertical_rl(children: &[Fragment], width: Au) {
+    for child in children {
+        let Some(base) = child.base() else {
+            continue;
+        };
+        let rect = base.rect();
+        base.set_rect(PhysicalRect::new(
+            PhysicalPoint::new(width - rect.max_x(), rect.origin.y),
+            rect.size,
+        ));
+        drop(base);
+        if let Fragment::Positioning(positioning) = child {
+            mirror_for_vertical_rl(&positioning.children, rect.size.width);
+        }
+    }
+}
+
 impl BoxFragment {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -167,6 +189,9 @@ impl BoxFragment {
         specific_layout_info: Option<SpecificLayoutInfo>,
     ) -> Self {
         let rare_data = BoxFragmentRareData::new(specific_layout_info);
+        if style.writing_mode.is_vertical_rl() {
+            mirror_for_vertical_rl(&children, content_rect.size.width);
+        }
         Self {
             base: BaseFragment::new(base_fragment_info, content_rect),
             style: style.into(),

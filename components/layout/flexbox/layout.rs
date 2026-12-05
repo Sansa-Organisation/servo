@@ -1561,10 +1561,7 @@ impl InitialFlexLineLayout<'_> {
         let mut item_used_cross_sizes = Vec::with_capacity(item_count);
         let mut item_margins = Vec::with_capacity(item_count);
         for item in self.items.iter_mut() {
-            let cross_axis = match flex_context.config.flex_axis {
-                FlexAxis::Row => LogicalAxis::Block,
-                FlexAxis::Column => LogicalAxis::Inline,
-            };
+            let cross_axis = item.item.cross_axis(flex_context);
             let layout = &mut item.layout_result;
             let get_content_size = || match cross_axis {
                 LogicalAxis::Block => layout.content_block_size.into(),
@@ -1799,18 +1796,24 @@ impl FlexItem<'_> {
             flex_axis,
         );
 
+        let cross_stretch_size = self.cross_stretch_size(flex_context);
         let (inline_size, block_size) = if cross_axis_is_item_block_axis {
             let cross_size = match used_cross_size_override {
                 Some(s) => SizeConstraint::Definite(s),
                 None => {
-                    let inline_stretch_size =
-                        containing_block.inline_stretch_size(self.pbm_auto_is_zero.main);
-                    let block_stretch_size =
-                        containing_block.block_stretch_size(self.pbm_auto_is_zero.cross);
+                    let main_stretch_size = match flex_axis {
+                        FlexAxis::Row => {
+                            containing_block.inline_stretch_size(self.pbm_auto_is_zero.main)
+                        },
+                        FlexAxis::Column => {
+                            containing_block.block_stretch_size(self.pbm_auto_is_zero.main)
+                        },
+                    };
+                    let block_stretch_size = cross_stretch_size;
                     let tentative_block_content_size = independent_formatting_context
                         .tentative_block_content_size(
                             self.preferred_aspect_ratio,
-                            inline_stretch_size,
+                            main_stretch_size,
                         );
                     if let Some(block_content_size) = tentative_block_content_size {
                         SizeConstraint::Definite(self.content_cross_sizes.resolve(
@@ -1833,8 +1836,7 @@ impl FlexItem<'_> {
             (used_main_size, cross_size)
         } else {
             let cross_size = used_cross_size_override.unwrap_or_else(|| {
-                let stretch_size =
-                    containing_block.inline_stretch_size(self.pbm_auto_is_zero.cross);
+                let stretch_size = cross_stretch_size;
                 self.content_cross_sizes.resolve(
                     LogicalAxis::Inline,
                     Size::FitContent,
@@ -1881,7 +1883,7 @@ impl FlexItem<'_> {
         } else if let Some(cross_size) = used_cross_size_override {
             cross_size.into()
         } else {
-            let stretch_size = containing_block.block_stretch_size(self.pbm_auto_is_zero.cross);
+            let stretch_size = cross_stretch_size;
             LazySize::new(
                 &self.content_cross_sizes,
                 LogicalAxis::Block,
@@ -1892,7 +1894,8 @@ impl FlexItem<'_> {
             )
         };
 
-        let layout = independent_formatting_context.layout(
+        // `item_as_containing_block` is along the item's own axes, even if orthogonal.
+        let (layout, _) = independent_formatting_context.layout_and_is_cached(
             flex_context.layout_context,
             &mut positioning_context,
             &item_as_containing_block,
@@ -2162,6 +2165,39 @@ impl FlexItem<'_> {
         outer_cross_start + margin.cross_start + self.border.cross_start + self.padding.cross_start
     }
 
+    /// The container's cross axis, as an axis of this item: its inline axis if the item is
+    /// orthogonal to a row container or parallel to a column one, otherwise its block axis.
+    fn cross_axis(&self, flex_context: &FlexContext) -> LogicalAxis {
+        if cross_axis_is_item_block_axis(
+            flex_context.config.writing_mode.is_horizontal(),
+            self.box_.style().writing_mode.is_horizontal(),
+            flex_context.config.flex_axis,
+        ) {
+            LogicalAxis::Block
+        } else {
+            LogicalAxis::Inline
+        }
+    }
+
+    /// The size this item stretches to along the container's cross axis.
+    fn cross_stretch_size(&self, flex_context: &FlexContext) -> Option<Au> {
+        let pbm_sum = self.pbm_auto_is_zero.cross;
+        let containing_block = flex_context.containing_block;
+        match flex_context.config.flex_axis {
+            FlexAxis::Column => containing_block.inline_stretch_size(pbm_sum),
+            FlexAxis::Row
+                if self
+                    .box_
+                    .independent_formatting_context
+                    .is_orthogonal_to(containing_block.style.writing_mode) =>
+            {
+                self.box_
+                    .orthogonal_cross_stretch_size(flex_context, pbm_sum)
+            },
+            FlexAxis::Row => containing_block.block_stretch_size(pbm_sum),
+        }
+    }
+
     #[inline]
     fn inline_content_sizes(&self, flex_context: &FlexContext, block_size: Au) -> ContentSizes {
         self.box_.inline_content_sizes(
@@ -2202,8 +2238,8 @@ impl FlexItem<'_> {
         used_main_size: Au,
         line_cross_size: Au,
     ) -> Option<Au> {
-        match flex_context.config.flex_axis {
-            FlexAxis::Column => Some(self.used_cross_size(
+        match self.cross_axis(flex_context) {
+            LogicalAxis::Inline => Some(self.used_cross_size(
                 LogicalAxis::Inline,
                 line_cross_size,
                 || self.inline_content_sizes(flex_context, used_main_size),
@@ -2211,7 +2247,7 @@ impl FlexItem<'_> {
             // The content size in the block axis is only known after laying out the item.
             // This is the same resolution as after the layout, so unlike an extrinsic
             // resolution, it's exact when intrinsic minimum or maximum sizes are involved.
-            FlexAxis::Row => {
+            LogicalAxis::Block => {
                 let mut needs_content_size = false;
                 let used_cross_size =
                     self.used_cross_size(LogicalAxis::Block, line_cross_size, || {
@@ -2525,6 +2561,38 @@ impl FlexItemBox {
                     );
                 (sizes, depends_on_block_constraints)
             },
+            FlexAxis::Column
+                if self
+                    .independent_formatting_context
+                    .is_orthogonal_to(containing_block.style.writing_mode) =>
+            {
+                // The container's block axis is the item's inline axis.
+                let content_box_sizes = &content_box_sizes_and_pbm.content_box_sizes;
+                let stretch_size = containing_block
+                    .size
+                    .inline
+                    .map(|size| (size - pbm_auto_is_zero.cross).max(Au::zero()));
+                let own_block_size = content_box_sizes.inline.resolve_extrinsic(
+                    Size::FitContent,
+                    Au::zero(),
+                    stretch_size,
+                );
+                let constraint_space =
+                    ConstraintSpace::new(own_block_size, self.style(), preferred_aspect_ratio);
+                let content_sizes = self
+                    .independent_formatting_context
+                    .inline_content_sizes(layout_context, &constraint_space)
+                    .sizes;
+                let size = content_box_sizes.block.resolve(
+                    LogicalAxis::Block,
+                    Size::FitContent,
+                    Au::zero,
+                    None,
+                    || content_sizes,
+                    false, /* is_table */
+                );
+                ((size + pbm_auto_is_zero.main).into(), true)
+            },
             FlexAxis::Column => {
                 let size = self.layout_for_block_content_size(
                     flex_context_getter(),
@@ -2698,12 +2766,25 @@ impl FlexItemBox {
             // properties in the block axis.
             let tentative_block_size = SizeConstraint::default();
 
-            // TODO: This is wrong if the item writing mode is different from the flex
-            // container's writing mode.
+            // The item's inline axis is the container's cross axis. That is the container's
+            // inline axis, unless the item is orthogonal to the container.
+            let orthogonal = self
+                .independent_formatting_context
+                .is_orthogonal_to(flex_context.containing_block.style.writing_mode);
             let inline_size = {
-                let stretch_size = flex_context
-                    .containing_block
-                    .inline_stretch_size(pbm_auto_is_zero.cross);
+                let (stretch_size, inline_sizes) = if orthogonal {
+                    (
+                        self.orthogonal_cross_stretch_size(flex_context, pbm_auto_is_zero.cross),
+                        &content_box_sizes.block,
+                    )
+                } else {
+                    (
+                        flex_context
+                            .containing_block
+                            .inline_stretch_size(pbm_auto_is_zero.cross),
+                        &content_box_sizes.inline,
+                    )
+                };
                 let get_content_size = || {
                     self.inline_content_sizes(
                         flex_context,
@@ -2711,7 +2792,7 @@ impl FlexItemBox {
                         preferred_aspect_ratio,
                     )
                 };
-                content_box_sizes.inline.resolve(
+                inline_sizes.resolve(
                     LogicalAxis::Inline,
                     automatic_inline_size,
                     Au::zero,
@@ -2754,6 +2835,22 @@ impl FlexItemBox {
             },
             IntrinsicSizingMode::Size => content_block_size(),
         }
+    }
+
+    /// The size an orthogonal item's inline axis, the container's block axis, stretches to:
+    /// the container's block size if definite, otherwise the initial containing block's.
+    /// <https://drafts.csswg.org/css-writing-modes/#orthogonal-auto>
+    fn orthogonal_cross_stretch_size(&self, flex_context: &FlexContext, pbm_sum: Au) -> Option<Au> {
+        let size = flex_context
+            .containing_block
+            .size
+            .block
+            .to_definite()
+            .unwrap_or_else(|| {
+                self.independent_formatting_context
+                    .initial_containing_block_extent(flex_context.layout_context)
+            });
+        Some((size - pbm_sum).max(Au::zero()))
     }
 
     fn inline_content_sizes(

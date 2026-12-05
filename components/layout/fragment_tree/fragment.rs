@@ -114,6 +114,9 @@ pub(crate) struct TextFragment {
     /// Whether this fragment's text is right-to-left (an odd bidi level). Its glyphs are then in
     /// visual order, left to right, so its last character comes first.
     pub is_rtl: bool,
+    /// Whether its glyphs are set upright in a vertical line (shaped top to bottom); otherwise a
+    /// vertical line's text is turned sideways.
+    pub upright: bool,
 }
 
 /// One glyph cluster of a [`TextFragment`], left to right as painted.

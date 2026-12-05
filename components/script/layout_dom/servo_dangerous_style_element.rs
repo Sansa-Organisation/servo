@@ -570,6 +570,13 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
                 return true;
             }
 
+            // The writing mode decides whether a box is orthogonal to its parent and children,
+            // and so whether they establish formatting contexts, and which characters of its
+            // text are upright. On `<body>`, it is also the root element's used writing mode.
+            if old.writing_mode != new.writing_mode {
+                return true;
+            }
+
             // NOTE: This should be kept in sync with the checks in `impl
             // StyleExt::establishes_block_formatting_context` for `ComputedValues` in
             // `components/layout/style_ext.rs`.

@@ -20,7 +20,7 @@ use style::values::specified::align::AlignFlags;
 use crate::cell::{ArcRefCell, RefOrAtomicRef};
 use crate::context::LayoutContext;
 use crate::dom_traversal::{Contents, NodeAndStyleInfo};
-use crate::formatting_contexts::IndependentFormattingContext;
+use crate::formatting_contexts::{IndependentFormattingContext, OrthogonalInlineSizing};
 use crate::fragment_tree::{
     BoxFragment, Fragment, FragmentFlags, HoistedSharedFragment, LayoutRootFragment,
 };
@@ -691,7 +691,6 @@ impl IndependentFormattingContext {
             },
             style: &style,
         };
-        // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
 
         let mut positioning_context = PositioningContext::default();
         let lazy_block_size = LazySize::new(
@@ -704,14 +703,31 @@ impl IndependentFormattingContext {
         );
 
         let containing_block = &containing_block.into();
-        let (layout, is_cached) = self.layout_and_is_cached(
-            layout_context,
-            &mut positioning_context,
-            &containing_block_for_children,
-            containing_block,
-            preferred_aspect_ratio,
-            &lazy_block_size,
-        );
+        let (layout, is_cached) = if self.is_orthogonal_to(containing_block_writing_mode) {
+            let layout = self.layout_orthogonal(
+                layout_context,
+                &mut positioning_context,
+                &containing_block_for_children,
+                containing_block,
+                preferred_aspect_ratio,
+                &OrthogonalInlineSizing {
+                    sizes: &inline_axis_solver.computed_sizes,
+                    automatic_size: inline_axis_solver.automatic_size(),
+                    stretch_size: inline_stretch_size,
+                },
+                || block_stretch_size.unwrap_or_default(),
+            );
+            (layout, false)
+        } else {
+            self.layout_and_is_cached(
+                layout_context,
+                &mut positioning_context,
+                &containing_block_for_children,
+                containing_block,
+                preferred_aspect_ratio,
+                &lazy_block_size,
+            )
+        };
         let IndependentFormattingContextLayoutResult {
             content_inline_size_for_table,
             content_block_size,
@@ -758,7 +774,18 @@ impl IndependentFormattingContext {
             },
             size: content_size,
         }
-        .as_physical(Some(containing_block))
+        .as_physical(Some(containing_block));
+        // Laid out from the left (see `LogicalRect::as_physical`): in a `vertical-rl` containing
+        // block, whose width is known, place it from the right.
+        let content_rect = if containing_block.style.writing_mode.is_vertical_rl() {
+            let width = containing_block.size.block.to_definite().unwrap_or_default();
+            PhysicalRect::new(
+                PhysicalPoint::new(width - content_rect.max_x(), content_rect.origin.y),
+                content_rect.size,
+            )
+        } else {
+            content_rect
+        }
         .translate(containing_block_origin);
 
         if is_cached &&
@@ -949,11 +976,24 @@ impl AbsoluteAxisSolver {
             },
         };
 
-        // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
-
+        // Whether the box's own start edge along this axis is the container's start edge. The
+        // axis is the box's other one if the box is orthogonal to the container:
+        // <https://drafts.csswg.org/css-writing-modes/#orthogonal-flows>.
         let self_value_matches_container = || {
-            self.axis == LogicalAxis::Block ||
-                self_writing_mode.is_bidi_ltr() == alignment_container_writing_mode.is_bidi_ltr()
+            let start_side = |writing_mode: WritingMode, axis| match axis {
+                LogicalAxis::Inline => writing_mode.inline_start_physical_side(),
+                LogicalAxis::Block => writing_mode.block_start_physical_side(),
+            };
+            let self_axis = match (
+                self_writing_mode.is_vertical() == alignment_container_writing_mode.is_vertical(),
+                self.axis,
+            ) {
+                (true, axis) => axis,
+                (false, LogicalAxis::Inline) => LogicalAxis::Block,
+                (false, LogicalAxis::Block) => LogicalAxis::Inline,
+            };
+            start_side(self_writing_mode, self_axis) ==
+                start_side(alignment_container_writing_mode, self.axis)
         };
 
         // Here we resolve the alignment to either start, center, or end.

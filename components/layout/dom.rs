@@ -28,6 +28,7 @@ use crate::flow::inline::text_run::TextRun;
 use crate::flow::inline::{
     InlineFormattingContext, InlineItem, SharedInlineStyles, WeakInlineItem,
 };
+use crate::flow::root::root_style_with_principal_writing_mode;
 use crate::flow::{BlockLevelBox, BlockLevelCreator};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::fragment_tree::{Fragment, FragmentFlags};
@@ -101,7 +102,11 @@ impl InnerDOMLayoutData {
 
     fn repair_style(&self, node: &ServoLayoutNode, context: &SharedStyleContext) {
         if let Some(layout_object) = &*self.self_box.borrow() {
-            layout_object.repair_style(context, node, &node.style(context));
+            let mut style = node.style(context);
+            if node.as_element().is_some_and(|element| element.is_root()) {
+                style = root_style_with_principal_writing_mode(context, *node, style);
+            }
+            layout_object.repair_style(context, node, &style);
         }
 
         for pseudo_layout_data in self.pseudo_boxes.iter() {
@@ -890,6 +895,10 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         };
 
         let info = NodeAndStyleInfo::new(*self, self.style(&layout_context.style_context));
+        let parent_writing_mode = layout_box
+            .parent()
+            .and_then(|parent| parent.with_base(|base| base.style.writing_mode))
+            .unwrap_or(info.style.writing_mode);
         let box_style = info.style.get_box();
         let Display::GeneratingBox(display) = box_style.display.into() else {
             return false;
@@ -925,6 +934,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                                 display_inside,
                                 contents(),
                                 independent_formatting_context.propagated_data,
+                                parent_writing_mode,
                             ),
                             BlockLevelCreator::Independent { .. }
                         ) {

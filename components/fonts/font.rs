@@ -462,6 +462,11 @@ bitflags! {
         const RTL_FLAG = 1 << 4;
         /// Set if word-break is set to keep-all.
         const KEEP_ALL_FLAG = 1 << 5;
+        /// Text is set upright in a vertical line: shaped top to bottom, with the font's vertical
+        /// metrics and alternates (`vert`). Each glyph's advance is its vertical advance and its
+        /// offset is where its horizontal origin (on the alphabetic baseline) goes, from the pen
+        /// on the line's central baseline, y downwards.
+        const VERTICAL_UPRIGHT_FLAG = 1 << 6;
     }
 }
 
@@ -565,6 +570,7 @@ impl Font {
     pub fn can_do_fast_shaping(&self, text: &str, options: &ShapingOptions) -> bool {
         options.script == Script::Latin &&
             !options.flags.contains(ShapingFlags::RTL_FLAG) &&
+            !options.flags.contains(ShapingFlags::VERTICAL_UPRIGHT_FLAG) &&
             *self.can_do_fast_shaping.get_or_init(|| {
                 self.table_for_tag(KERN).is_some() &&
                     self.table_for_tag(GPOS).is_none() &&

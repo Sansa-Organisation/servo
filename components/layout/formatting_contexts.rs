@@ -8,8 +8,9 @@ use layout_api::LayoutNode;
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::{ServoDangerousStyleElement, ServoLayoutNode};
 use servo_arc::Arc;
+use style::Zero;
 use style::context::SharedStyleContext;
-use style::logical_geometry::LogicalAxis;
+use style::logical_geometry::{LogicalAxis, WritingMode};
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 
@@ -19,15 +20,17 @@ use crate::dom_traversal::{Contents, NodeAndStyleInfo, NonReplacedContents};
 use crate::flexbox::FlexContainer;
 use crate::flow::BlockFormattingContext;
 use crate::flow::inline::InlineFormattingContext;
-use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
+use crate::fragment_tree::{BaseFragmentInfo, CollapsedBlockMargins, FragmentFlags};
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
 use crate::positioned::{LayoutRootLayoutInputs, PositioningContext};
 use crate::replaced::ReplacedContents;
 use crate::sizing::{
-    self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
-    SizeConstraint,
+    self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
+    SizeConstraint, Sizes,
 };
-use crate::style_ext::{AspectRatio, Display, DisplayInside, LayoutStyle};
+use crate::style_ext::{
+    AspectRatio, Clamp, ContentBoxSizesAndPBM, Display, DisplayInside, LayoutStyle,
+};
 use crate::table::Table;
 use crate::taffy::TaffyContainer;
 use crate::{
@@ -99,6 +102,17 @@ impl Baselines {
             last: self.last.map(|last| last + block_offset),
         }
     }
+}
+
+/// How to size an orthogonal box along its containing block's inline axis, which is the
+/// box's own block axis. See [`IndependentFormattingContext::layout_orthogonal`].
+pub(crate) struct OrthogonalInlineSizing<'a> {
+    /// The box's sizing properties along that axis.
+    pub sizes: &'a Sizes,
+    /// The size `auto` resolves to.
+    pub automatic_size: Size<Au>,
+    /// The size `stretch` resolves to.
+    pub stretch_size: Option<Au>,
 }
 
 impl IndependentFormattingContext {
@@ -376,11 +390,178 @@ impl IndependentFormattingContext {
             true, /* establishes_containing_block */
             skippable_for_block_percentage_quirk,
             |padding_border_sums| self.preferred_aspect_ratio(padding_border_sums),
-            |constraint_space| self.inline_content_sizes(layout_context, constraint_space),
+            |constraint_space| {
+                if !self.is_orthogonal_to(containing_block.style.writing_mode) {
+                    return self.inline_content_sizes(layout_context, constraint_space);
+                }
+                // An orthogonal box contributes its block size, found by laying it out.
+                let inline_size = self.orthogonal_inline_size(
+                    layout_context,
+                    constraint_space.block_size,
+                    || self.orthogonal_available_inline_size(layout_context, containing_block),
+                    SizeConstraint::default(),
+                );
+                let (layout, _) = self.layout_and_is_cached(
+                    layout_context,
+                    &mut PositioningContext::default(),
+                    &ContainingBlock {
+                        size: ContainingBlockSize {
+                            inline: inline_size,
+                            block: SizeConstraint::default(),
+                        },
+                        style: self.style(),
+                    },
+                    &ContainingBlock {
+                        size: ContainingBlockSize {
+                            inline: containing_block.size.inline.unwrap_or_default(),
+                            block: containing_block.size.block.into(),
+                        },
+                        style: containing_block.style,
+                    },
+                    None,
+                    &LazySize::intrinsic(),
+                );
+                InlineContentSizesResult {
+                    sizes: layout.content_block_size.into(),
+                    depends_on_block_constraints: true,
+                }
+            },
             |preferred_aspect_ratio| {
                 self.tentative_block_content_size(preferred_aspect_ratio, None)
             },
         )
+    }
+
+    /// Whether this box's writing mode is orthogonal to `writing_mode`, the writing mode of
+    /// its containing block. Replaced boxes are sized physically, so they never are.
+    /// <https://drafts.csswg.org/css-writing-modes/#orthogonal-flows>
+    pub(crate) fn is_orthogonal_to(&self, writing_mode: WritingMode) -> bool {
+        !self.is_replaced() && self.style().writing_mode.is_vertical() != writing_mode.is_vertical()
+    }
+
+    /// The space an orthogonal box fills along its own inline axis when its containing
+    /// block's size in that axis is indefinite: the initial containing block's.
+    /// <https://drafts.csswg.org/css-writing-modes/#orthogonal-auto>
+    pub(crate) fn initial_containing_block_extent(&self, layout_context: &LayoutContext) -> Au {
+        let viewport = layout_context
+            .style_context
+            .stylist
+            .device()
+            .au_viewport_size();
+        if self.style().writing_mode.is_vertical() {
+            viewport.height
+        } else {
+            viewport.width
+        }
+    }
+
+    /// The space an orthogonal box's content box fills along its own inline axis: its
+    /// containing block's size in that axis if definite, otherwise the initial containing
+    /// block's, less its padding, border and margins.
+    fn orthogonal_available_inline_size(
+        &self,
+        layout_context: &LayoutContext,
+        containing_block: &IndefiniteContainingBlock,
+    ) -> Au {
+        let pbm = self
+            .layout_style()
+            .content_box_sizes_and_padding_border_margin(containing_block)
+            .pbm;
+        let pbm_sum = pbm.padding_border_sums.block + pbm.margin.auto_is(Au::zero).block_sum();
+        let available = containing_block
+            .size
+            .block
+            .unwrap_or_else(|| self.initial_containing_block_extent(layout_context));
+        (available - pbm_sum).max(Au::zero())
+    }
+
+    /// The inline size of the content box of an orthogonal box, given `block_size`, the
+    /// constraint on it along the block axis of the containing block. When that is
+    /// indefinite, the box is fit-content sized within `available`.
+    /// <https://drafts.csswg.org/css-writing-modes/#orthogonal-auto>
+    pub(crate) fn orthogonal_inline_size(
+        &self,
+        layout_context: &LayoutContext,
+        block_size: SizeConstraint,
+        available: impl FnOnce() -> Au,
+        own_block_size: SizeConstraint,
+    ) -> Au {
+        let (min, max) = match block_size {
+            SizeConstraint::Definite(size) => return size,
+            SizeConstraint::MinMax(min, max) => (min, max),
+        };
+        let constraint_space = ConstraintSpace::new(own_block_size, self.style(), None);
+        self.inline_content_sizes(layout_context, &constraint_space)
+            .sizes
+            .shrink_to_fit(available())
+            .clamp_between_extremums(min, max)
+    }
+
+    /// Lays out a box whose writing mode is orthogonal to its containing block's. The caller
+    /// sized the box along the axes of the containing block: `containing_block_for_children`
+    /// holds the block size constraint, `inline_sizing` how to size the box along the
+    /// containing block's inline axis, and `available` the space along its block axis. This
+    /// lays the contents out along the box's own axes, then returns sizes along the
+    /// containing block's axes again: the inline size in `content_inline_size_for_table`
+    /// and the block size in `content_block_size`.
+    /// <https://drafts.csswg.org/css-writing-modes/#orthogonal-flows>
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn layout_orthogonal(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        containing_block_for_children: &ContainingBlock,
+        containing_block: &ContainingBlock,
+        preferred_aspect_ratio: Option<AspectRatio>,
+        inline_sizing: &OrthogonalInlineSizing,
+        available: impl FnOnce() -> Au,
+    ) -> IndependentFormattingContextLayoutResult {
+        // The box's own block axis is the containing block's inline axis.
+        let own_block_size = inline_sizing.sizes.resolve_extrinsic(
+            inline_sizing.automatic_size,
+            Au::zero(),
+            inline_sizing.stretch_size,
+        );
+        let lazy_own_block_size = LazySize::new(
+            inline_sizing.sizes,
+            LogicalAxis::Block,
+            inline_sizing.automatic_size,
+            Au::zero,
+            inline_sizing.stretch_size,
+            self.is_table(),
+        );
+        let own_inline_size = self.orthogonal_inline_size(
+            layout_context,
+            containing_block_for_children.size.block,
+            available,
+            own_block_size,
+        );
+        let own_containing_block = ContainingBlock {
+            size: ContainingBlockSize {
+                inline: own_inline_size,
+                block: own_block_size,
+            },
+            style: self.style(),
+        };
+        let mut result = self
+            .layout_and_is_cached(
+                layout_context,
+                positioning_context,
+                &own_containing_block,
+                containing_block,
+                preferred_aspect_ratio,
+                &lazy_own_block_size,
+            )
+            .0;
+        let own_block_size = lazy_own_block_size.resolve(|| result.content_block_size);
+        result.content_inline_size_for_table = Some(own_block_size);
+        result.content_block_size = own_inline_size;
+        // Baselines along the box's own block axis mean nothing to the containing block;
+        // an orthogonal box synthesizes its baseline from its border box.
+        result.baselines = Baselines::default();
+        result.collapsible_margins_in_children = CollapsedBlockMargins::zero();
+        result.depends_on_block_constraints = true;
+        result
     }
 
     pub(crate) fn repair_style(
@@ -565,6 +746,37 @@ impl IndependentFormattingContext {
         preferred_aspect_ratio: Option<AspectRatio>,
         lazy_block_size: &LazySize,
     ) -> IndependentFormattingContextLayoutResult {
+        if self.is_orthogonal_to(containing_block.style.writing_mode) {
+            let indefinite_containing_block = IndefiniteContainingBlock::from(containing_block);
+            let ContentBoxSizesAndPBM {
+                content_box_sizes,
+                pbm,
+                ..
+            } = self
+                .layout_style()
+                .content_box_sizes_and_padding_border_margin(&indefinite_containing_block);
+            let margin = pbm.margin.auto_is(Au::zero);
+            let stretch_size =
+                containing_block.size.inline - pbm.padding_border_sums.inline - margin.inline_sum();
+            return self.layout_orthogonal(
+                layout_context,
+                positioning_context,
+                containing_block_for_children,
+                containing_block,
+                preferred_aspect_ratio,
+                &OrthogonalInlineSizing {
+                    sizes: &content_box_sizes.inline,
+                    automatic_size: Size::FitContent,
+                    stretch_size: Some(stretch_size.max(Au::zero())),
+                },
+                || {
+                    self.orthogonal_available_inline_size(
+                        layout_context,
+                        &indefinite_containing_block,
+                    )
+                },
+            );
+        }
         self.layout_and_is_cached(
             layout_context,
             positioning_context,
@@ -576,6 +788,8 @@ impl IndependentFormattingContext {
         .0
     }
 
+    /// The content block size of this box laid out with `inline_size` and an indefinite block
+    /// size, both along the box's own axes, even if orthogonal to `containing_block`.
     pub(crate) fn content_block_size_under_default_constraint(
         &self,
         layout_context: &LayoutContext,
@@ -591,7 +805,7 @@ impl IndependentFormattingContext {
         {
             return content_block_size;
         }
-        self.layout(
+        self.layout_and_is_cached(
             layout_context,
             positioning_context,
             &ContainingBlock {
@@ -605,6 +819,7 @@ impl IndependentFormattingContext {
             preferred_aspect_ratio,
             lazy_block_size,
         )
+        .0
         .content_block_size
     }
 

@@ -158,6 +158,10 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
+
+    /// While a vertical text fragment paints its turned parts: the turned reference frame that
+    /// [`Self::common_properties`] puts items in, instead of the traversal state's.
+    turned_spatial_id: Option<SpatialId>,
 }
 
 struct InspectorHighlight {
@@ -265,6 +269,7 @@ impl DisplayListBuilder<'_> {
             shell_background_color,
             frame_focused,
             glyph_buffer: Vec::new(),
+            turned_spatial_id: None,
         };
 
         // Clear any caret color from previous display list constructions.
@@ -604,7 +609,9 @@ impl DisplayListBuilder<'_> {
         // for fragments that paint their entire border rectangle.
         wr::CommonItemProperties {
             clip_rect,
-            spatial_id: self.spatial_id(state.spatial_id),
+            spatial_id: self
+                .turned_spatial_id
+                .unwrap_or_else(|| self.spatial_id(state.spatial_id)),
             clip_chain_id: self.clip_chain_id(state.clip_id),
             flags: style.webrender_primitive_flags(),
         }
@@ -1189,12 +1196,153 @@ impl Fragment {
         state: &TraversalState,
         line_box_rect: &PhysicalRect<Au>,
     ) {
-        // NB: The order of painting text components (CSS Text Decoration Module Level 3) is:
-        // shadows, underline, overline, text, text-emphasis, and then line-through.
-        let mut rect = fragment.base.rect().translate(state.origin.to_vector());
+        let rect = fragment.base.rect().translate(state.origin.to_vector());
+        let writing_mode = fragment.style().writing_mode;
+        if writing_mode.is_vertical() {
+            Self::build_display_list_for_vertical_text_fragment(
+                fragment,
+                builder,
+                state,
+                line_box_rect,
+                rect,
+                writing_mode,
+            );
+            return;
+        }
         let mut baseline_origin = rect.origin;
         baseline_origin.y += fragment.font_metrics.ascent;
+        Self::build_display_list_for_text(
+            fragment,
+            builder,
+            state,
+            Some(line_box_rect),
+            rect,
+            baseline_origin,
+            None,
+        );
+    }
 
+    /// A text fragment in a vertical line. Its decorations, and its glyphs unless they are upright,
+    /// are painted as horizontal text in a reference frame turned a quarter turn (clockwise, or
+    /// anticlockwise for `sideways-lr`), whose x axis runs along the line. Upright glyphs are
+    /// placed one under another on the line's central baseline.
+    fn build_display_list_for_vertical_text_fragment(
+        fragment: &TextFragment,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        line_box_rect: &PhysicalRect<Au>,
+        rect: PhysicalRect<Au>,
+        writing_mode: style::logical_geometry::WritingMode,
+    ) {
+        use style::logical_geometry::WritingMode;
+        let metrics = &fragment.font_metrics;
+        let clockwise = !(writing_mode.is_sideways() && writing_mode.is_vertical_lr() &&
+            !writing_mode.intersects(WritingMode::LINE_INVERTED) &&
+            writing_mode.intersects(WritingMode::VERTICAL_SIDEWAYS));
+        let block_start_is_left = writing_mode.is_vertical_lr();
+        let from_block_start = |distance: Au| {
+            if block_start_is_left {
+                rect.min_x() + distance
+            } else {
+                rect.max_x() - distance
+            }
+        };
+        // Where the alphabetic baseline of the turned text is (x), and the line's central baseline.
+        let (alphabetic_x, central_x) = if crate::flow::inline::uses_central_baseline(writing_mode) {
+            let central = from_block_start((metrics.ascent + metrics.descent).scale_by(0.5));
+            (central - (metrics.ascent - metrics.descent).scale_by(0.5), central)
+        } else {
+            // Line layout put the line-over side (where the turned glyphs' tops face) on the block
+            // start side, except in `vertical-lr`, where it is the block end (see
+            // `line_font_metrics`).
+            let line_over_extent = if writing_mode.intersects(WritingMode::LINE_INVERTED) {
+                metrics.descent
+            } else {
+                metrics.ascent
+            };
+            let alphabetic = from_block_start(line_over_extent);
+            let towards_tops = (metrics.ascent - metrics.descent).scale_by(0.5);
+            let central = if clockwise {
+                alphabetic + towards_tops
+            } else {
+                alphabetic - towards_tops
+            };
+            (alphabetic, central)
+        };
+
+        // The turned frame: its origin is the fragment's corner where its line starts on the
+        // line-over side, its x axis runs along the line and its y axis towards the line-under side.
+        let (origin, angle, local_baseline) = if clockwise {
+            (
+                LayoutPoint::new(rect.max_x().to_f32_px(), rect.min_y().to_f32_px()),
+                90.0f32,
+                rect.max_x() - alphabetic_x,
+            )
+        } else {
+            (
+                LayoutPoint::new(rect.min_x().to_f32_px(), rect.max_y().to_f32_px()),
+                -90.0f32,
+                alphabetic_x - rect.min_x(),
+            )
+        };
+        let transform = wr::units::LayoutTransform::rotation(
+            0.0,
+            0.0,
+            1.0,
+            euclid::Angle::degrees(angle),
+        );
+        let parent = builder.spatial_id(state.spatial_id);
+        let turned = builder.wr().push_reference_frame(
+            origin,
+            parent,
+            TransformStyle::Flat,
+            PropertyBinding::Value(transform),
+            wr::ReferenceFrameKind::Transform {
+                is_2d_scale_translation: false,
+                should_snap: false,
+                paired_with_perspective: false,
+            },
+        );
+        builder.wr().pop_reference_frame();
+
+        let local_rect = PhysicalRect::new(
+            PhysicalPoint::new(Au::zero(), local_baseline - metrics.ascent),
+            PhysicalSize::new(rect.size.height, rect.size.width),
+        );
+        let vertical = VerticalText {
+            physical_rect: rect,
+            clockwise,
+            upright_at: fragment.upright.then_some(central_x),
+        };
+        builder.turned_spatial_id = Some(turned);
+        Self::build_display_list_for_text(
+            fragment,
+            builder,
+            state,
+            None, /* selection in vertical text isn't painted yet */
+            local_rect,
+            PhysicalPoint::new(Au::zero(), local_baseline),
+            Some(&vertical),
+        );
+        builder.turned_spatial_id = None;
+        let _ = line_box_rect;
+    }
+
+    /// Paint a text fragment whose line runs along the x axis of the space it is painted in:
+    /// `rect` is its rectangle there and `baseline_origin` where its first glyph's pen starts.
+    /// `vertical` is set for a vertical line's text, painted in a turned frame.
+    #[allow(clippy::too_many_arguments)]
+    fn build_display_list_for_text(
+        fragment: &TextFragment,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        line_box_rect: Option<&PhysicalRect<Au>>,
+        mut rect: PhysicalRect<Au>,
+        baseline_origin: PhysicalPoint<Au>,
+        vertical: Option<&VerticalText>,
+    ) {
+        // NB: The order of painting text components (CSS Text Decoration Module Level 3) is:
+        // shadows, underline, overline, text, text-emphasis, and then line-through.
         let (largest_advance, entirely_white_space) = collect_glyphs(
             &mut builder.glyph_buffer,
             &fragment.glyphs,
@@ -1224,6 +1372,14 @@ impl Fragment {
             .inflate(largest_advance.scale_by(2.0), Au::zero())
             .to_webrender();
         let common = builder.common_properties(state, glyph_bounds, &parent_style);
+        // Paint timing measures glyphs where they are on the page.
+        let timing_bounds = match vertical {
+            Some(vertical) => vertical
+                .physical_rect
+                .inflate(Au::zero(), largest_advance.scale_by(2.0))
+                .to_webrender(),
+            None => glyph_bounds,
+        };
 
         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to
         // back).
@@ -1235,7 +1391,10 @@ impl Fragment {
                     clip_chain_id: common.clip_chain_id,
                 },
                 wr::Shadow {
-                    offset: LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px()),
+                    offset: vertical.map_or(
+                        LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px()),
+                        |vertical| vertical.turned_offset(shadow.horizontal.px(), shadow.vertical.px()),
+                    ),
                     color: rgba(shadow.color.resolve_to_absolute(&color)),
                     blur_radius: shadow.blur.px(),
                 },
@@ -1243,7 +1402,9 @@ impl Fragment {
             );
         }
 
-        Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
+        if let Some(line_box_rect) = line_box_rect {
+            Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
+        }
 
         for decoration in [
             TextDecorationLine::UNDERLINE,
@@ -1261,18 +1422,77 @@ impl Fragment {
             );
         }
 
-        builder.webrender_display_list_builder.push_text(
-            &common,
-            glyph_bounds,
-            &builder.glyph_buffer,
-            fragment.font_key,
-            rgba(color),
-            None,
-        );
+        match vertical.and_then(|vertical| Some((vertical, vertical.upright_at?))) {
+            Some((vertical, central_x)) => {
+                // Upright glyphs are painted where they are on the page, so their shadows' offsets
+                // aren't turned.
+                let turned = builder.turned_spatial_id.take();
+                if !shadows.0.is_empty() {
+                    builder.wr().pop_all_shadows();
+                }
+                let physical_common =
+                    builder.common_properties(state, timing_bounds, &parent_style);
+                for shadow in shadows.0.iter().rev() {
+                    builder.wr().push_shadow(
+                        &wr::SpaceAndClipInfo {
+                            spatial_id: physical_common.spatial_id,
+                            clip_chain_id: physical_common.clip_chain_id,
+                        },
+                        wr::Shadow {
+                            offset: LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px()),
+                            color: rgba(shadow.color.resolve_to_absolute(&color)),
+                            blur_radius: shadow.blur.px(),
+                        },
+                        true, /* should_inflate */
+                    );
+                }
+                collect_upright_glyphs(
+                    &mut builder.glyph_buffer,
+                    &fragment.glyphs,
+                    PhysicalPoint::new(central_x, vertical.physical_rect.min_y()),
+                    fragment.justification_adjustment,
+                );
+                builder.webrender_display_list_builder.push_text(
+                    &physical_common,
+                    timing_bounds,
+                    &builder.glyph_buffer,
+                    fragment.font_key,
+                    rgba(color),
+                    None,
+                );
+                if !shadows.0.is_empty() {
+                    builder.wr().pop_all_shadows();
+                }
+                builder.turned_spatial_id = turned;
+                for shadow in shadows.0.iter().rev() {
+                    builder.wr().push_shadow(
+                        &wr::SpaceAndClipInfo {
+                            spatial_id: common.spatial_id,
+                            clip_chain_id: common.clip_chain_id,
+                        },
+                        wr::Shadow {
+                            offset: vertical
+                                .turned_offset(shadow.horizontal.px(), shadow.vertical.px()),
+                            color: rgba(shadow.color.resolve_to_absolute(&color)),
+                            blur_radius: shadow.blur.px(),
+                        },
+                        true, /* should_inflate */
+                    );
+                }
+            },
+            None => builder.webrender_display_list_builder.push_text(
+                &common,
+                glyph_bounds,
+                &builder.glyph_buffer,
+                fragment.font_key,
+                rgba(color),
+                None,
+            ),
+        }
 
         if builder
             .paint_timing_handler
-            .check_if_paintable(glyph_bounds, state.accumulated_opacity)
+            .check_if_paintable(timing_bounds, state.accumulated_opacity)
         {
             // From <https://www.w3.org/TR/paint-timing/#contentful>:
             // An element target is contentful when one or more of the following apply:
@@ -1285,7 +1505,7 @@ impl Fragment {
                     state,
                     &state.container_timing_roots,
                     state.containing_element_tag,
-                    glyph_bounds,
+                    timing_bounds,
                     common.clip_rect,
                     None,
                     None,
@@ -1301,7 +1521,7 @@ impl Fragment {
                         .cumulative_node_to_root_transform(state.spatial_id);
                     builder.paint_timing_handler.accumulate_text_rect(
                         tag,
-                        rect.to_webrender(),
+                        vertical.map_or(rect, |vertical| vertical.physical_rect).to_webrender(),
                         transform,
                         &parent_style,
                     );
@@ -1322,6 +1542,7 @@ impl Fragment {
             builder.wr().pop_all_shadows();
         }
     }
+
 
     fn build_display_list_for_text_decoration_line(
         state: &TraversalState,
@@ -2505,6 +2726,57 @@ fn rgba(color: AbsoluteColor) -> wr::ColorF {
         rgba.components.2.clamp(0.0, 1.0),
         rgba.alpha.clamp(0.0, 1.0),
     )
+}
+
+/// How a vertical line's text fragment is painted (see
+/// [`DisplayListBuilder::build_display_list_for_vertical_text_fragment`]).
+struct VerticalText {
+    /// The fragment's rectangle on the page.
+    physical_rect: PhysicalRect<Au>,
+    /// Whether the turned frame is turned clockwise (anticlockwise for `sideways-lr`).
+    clockwise: bool,
+    /// For upright glyphs: the x of the line's central baseline, which they are centred on.
+    upright_at: Option<Au>,
+}
+
+impl VerticalText {
+    /// A page offset (a shadow's) in the turned frame.
+    fn turned_offset(&self, x: f32, y: f32) -> LayoutVector2D {
+        if self.clockwise {
+            LayoutVector2D::new(y, -x)
+        } else {
+            LayoutVector2D::new(-y, x)
+        }
+    }
+}
+
+/// Clear `glyphs` and fill it with upright glyphs (shaped top to bottom, see
+/// `ShapingFlags::VERTICAL_UPRIGHT_FLAG`): each glyph's offset places its horizontal origin from a
+/// pen that starts at `pen` (on the central baseline, at the top of the fragment) and moves down
+/// by each advance.
+fn collect_upright_glyphs(
+    glyphs: &mut Vec<GlyphInstance>,
+    shaped_text_slices: &[Arc<ShapedTextSlice>],
+    mut pen: PhysicalPoint<Au>,
+    justification_adjustment: Au,
+) {
+    glyphs.clear();
+    for shaped_text_slice in shaped_text_slices {
+        for glyph in shaped_text_slice.glyphs() {
+            let offset = glyph.offset().unwrap_or(Point2D::zero());
+            glyphs.push(GlyphInstance {
+                index: glyph.id(),
+                point: LayoutPoint::new(
+                    (pen.x + offset.x).to_f32_px(),
+                    (pen.y + offset.y).to_f32_px(),
+                ),
+            });
+            if glyph.char_is_word_separator() {
+                pen.y += justification_adjustment;
+            }
+            pen.y += glyph.advance();
+        }
+    }
 }
 
 /// Clear `glyphs` and fill it with a [`GlyphInstance`] for every glyph in the given

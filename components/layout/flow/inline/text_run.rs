@@ -18,6 +18,7 @@ use servo_arc::Arc as ServoArc;
 use servo_base::text::{RangeAny, Utf8CodeUnits, Utf32CodeUnits, is_bidi_control};
 use smallvec::SmallVec;
 use style::Zero;
+use style::logical_geometry::WritingMode;
 use style::computed_values::font_kerning::T as FontKerning;
 use style::computed_values::font_variant_position::T as FontVariantPosition;
 use style::computed_values::text_rendering::T as TextRendering;
@@ -59,6 +60,9 @@ enum SegmentStartSoftWrapPolicy {
 pub(crate) struct FontAndScriptInfo {
     /// The script used when shaping a [`TextRunSegment`].
     pub script: Script,
+    /// Whether the segment is set upright in a vertical line (shaped top to bottom), rather than
+    /// turned sideways like horizontal text. See [`upright_in_vertical_text`].
+    pub upright: bool,
     /// The rest of the font information which is never modified.
     #[conditional_malloc_size_of]
     pub font_info: Arc<FontInfo>,
@@ -71,6 +75,7 @@ impl FontAndScriptInfo {
     pub(crate) fn simple_for_font(font: FontRef) -> Self {
         Self {
             script: Script::Common,
+            upright: false,
             font_info: Arc::new(FontInfo::simple_for_font(font)),
         }
     }
@@ -138,6 +143,9 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
         let mut flags = ShapingFlags::empty();
         if info.font_info.bidi_level.is_rtl() {
             flags.insert(ShapingFlags::RTL_FLAG);
+        }
+        if info.upright {
+            flags.insert(ShapingFlags::VERTICAL_UPRIGHT_FLAG);
         }
 
         // From https://www.w3.org/TR/css-text-3/#cursive-script:
@@ -227,8 +235,12 @@ impl TextRunSegment {
         new_font: &Option<FontRef>,
         new_script: Script,
         new_bidi_level: Level,
+        new_upright: Option<bool>,
     ) -> bool {
         if self.info.font_info.bidi_level != new_bidi_level {
+            return false;
+        }
+        if new_upright.is_some_and(|upright| upright != self.info.upright) {
             return false;
         }
         if new_font
@@ -254,6 +266,7 @@ impl TextRunSegment {
         if !script_is_specific(self.info.script) && script_is_specific(new_script) {
             self.info = FontAndScriptInfo {
                 script: new_script,
+                upright: self.info.upright,
                 font_info: self.info.font_info.clone(),
             };
         }
@@ -553,6 +566,7 @@ impl TextRun {
             None
         };
         let text_rendering = inherited_text_style.text_rendering;
+        let writing_mode = parent_style.writing_mode;
 
         let mut current: Option<TextRunSegment> = None;
         let mut results = Vec::new();
@@ -612,11 +626,12 @@ impl TextRun {
                 continue;
             }
 
-            let (font, script, bidi_level) = if character_cannot_change_font(character) {
+            let (font, script, bidi_level, upright) = if character_cannot_change_font(character) {
                 (
                     None,
                     Script::Common,
                     bidi_levels.level(current_byte_index.into()),
+                    None,
                 )
             } else {
                 (
@@ -628,12 +643,13 @@ impl TextRun {
                     ),
                     Script::from(character),
                     bidi_levels.level(current_byte_index.into()),
+                    Some(upright_in_vertical_text(character, writing_mode)),
                 )
             };
 
             // If the existing segment is compatible with the character, just merge the character into it.
             if let Some(current) = current.as_mut() &&
-                current.is_compatible(&font, script, bidi_level)
+                current.is_compatible(&font, script, bidi_level, upright)
             {
                 current.update(
                     next_byte_index,
@@ -656,6 +672,7 @@ impl TextRun {
                 );
             let info = FontAndScriptInfo {
                 script,
+                upright: upright.unwrap_or_else(|| upright_in_vertical_text(character, writing_mode)),
                 font_info: Arc::new(FontInfo {
                     font,
                     bidi_level,
@@ -804,6 +821,24 @@ impl TextRun {
 /// Cursive scripts do not admit gaps between their letters for either justification
 /// or letter-spacing. The following Unicode scripts are included: Arabic, Hanifi
 /// Rohingya, Mandaic, Mongolian, N’Ko, Phags Pa, Syriac
+/// Whether `character` is set upright in a line of `writing_mode`, per `text-orientation`
+/// (<https://drafts.csswg.org/css-writing-modes/#text-orientation>): never in horizontal and
+/// sideways writing modes, always for `upright`, and for `mixed` when its Unicode
+/// `Vertical_Orientation` (UAX #50) is upright, or transformed (shaped top to bottom, the font's
+/// vertical alternates do the transforming).
+pub(crate) fn upright_in_vertical_text(character: char, writing_mode: WritingMode) -> bool {
+    if !writing_mode.is_vertical() || writing_mode.is_sideways() {
+        return false;
+    }
+    if writing_mode.is_upright() {
+        return true;
+    }
+    !matches!(
+        unicode_vo::char_orientation(character),
+        unicode_vo::Orientation::Rotated
+    )
+}
+
 fn is_cursive_script(script: Script) -> bool {
     matches!(
         script,

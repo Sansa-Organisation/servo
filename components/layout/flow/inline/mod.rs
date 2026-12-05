@@ -1850,7 +1850,8 @@ impl InlineFormattingContextLayout<'_> {
         // If the metrics of this font don't match the default font, we are likely using another
         // font from the font list or a fallback and should incorporate its block size into the block
         // size of the container.
-        let font_metrics = info.font_info.font.metrics();
+        let font_metrics =
+            &line_font_metrics(info.font_info.font.metrics(), self.containing_block().style.writing_mode);
         if current_inline_container_state
             .font_metrics
             .block_metrics_meaningfully_differ(font_metrics)
@@ -2729,6 +2730,39 @@ impl InlineFormattingContext {
     }
 }
 
+/// Whether lines of `writing_mode` sit on the central baseline: vertical lines, except sideways
+/// ones, which keep the alphabetic baseline of horizontal text turned sideways
+/// (<https://drafts.csswg.org/css-inline/#dominant-baseline-property>).
+pub(crate) fn uses_central_baseline(writing_mode: style::logical_geometry::WritingMode) -> bool {
+    writing_mode.is_vertical() && !writing_mode.is_sideways()
+}
+
+/// `metrics` as line layout uses them in `writing_mode`, where "ascent" is the extent towards the
+/// block start: on the central baseline, a font's ascent and descent are each half of its em box
+/// (ascent + descent), so its glyphs are centred on the line; in `vertical-lr` with sideways text,
+/// the glyphs' tops face the block end, so ascent and descent swap.
+pub(crate) fn line_font_metrics(
+    metrics: &Arc<FontMetrics>,
+    writing_mode: style::logical_geometry::WritingMode,
+) -> Arc<FontMetrics> {
+    if !uses_central_baseline(writing_mode) {
+        if writing_mode.intersects(style::logical_geometry::WritingMode::LINE_INVERTED) {
+            return Arc::new(FontMetrics {
+                ascent: metrics.descent,
+                descent: metrics.ascent,
+                ..(**metrics).clone()
+            });
+        }
+        return metrics.clone();
+    }
+    let half = (metrics.ascent + metrics.descent).scale_by(0.5);
+    Arc::new(FontMetrics {
+        ascent: half,
+        descent: half,
+        ..(**metrics).clone()
+    })
+}
+
 impl InlineContainerState {
     fn new(
         style: ServoArc<ComputedValues>,
@@ -2738,7 +2772,7 @@ impl InlineContainerState {
     ) -> Self {
         let font_metrics = default_font
             .as_ref()
-            .map(|font| font.metrics().clone())
+            .map(|font| line_font_metrics(font.metrics(), style.writing_mode))
             .unwrap_or_else(FontMetrics::empty);
         let mut baseline_offset = Au::zero();
         let mut strut_block_sizes = {

@@ -240,6 +240,11 @@ impl LayoutBoxBase {
         if !cache.applicable_for_inline_size(containing_block_for_children.size.inline) {
             return Err(None);
         }
+        // The fragments of a `vertical-rl` box were mirrored when its `BoxFragment` was made
+        // (see `mirror_for_vertical_rl`), so they can't be put in a new one.
+        if containing_block_for_children.style.writing_mode.is_vertical_rl() {
+            return Err(cache.content_block_size_under_default_constraint);
+        }
         if !cache.applicable_for_block_size(containing_block_for_children.size.block) {
             return Err(cache.content_block_size_under_default_constraint);
         }

@@ -31,9 +31,9 @@ use crate::layout_box_base::IndependentFormattingContextLayoutResult;
 use crate::positioned::{AbsolutelyPositionedBox, PositioningContext, PositioningContextLength};
 use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
-    SizeConstraint,
+    SizeConstraint, Sizes,
 };
-use crate::style_ext::{Clamp, ContentBoxSizesAndPBM, LayoutStyle};
+use crate::style_ext::{AspectRatio, Clamp, ContentBoxSizesAndPBM, LayoutStyle};
 use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock};
 
 const DUMMY_NODE_ID: taffy::NodeId = taffy::NodeId::new(u64::MAX);
@@ -184,6 +184,22 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 let preferred_aspect_ratio =
                     independent_context.preferred_aspect_ratio(&pbm.padding_border_sums);
 
+                if independent_context.is_orthogonal_to(containing_block.style.writing_mode) {
+                    return layout_orthogonal_grid_item(
+                        self.layout_context,
+                        self.content_box_size_override,
+                        &mut self.child_specific_layout_infos[usize::from(node_id)],
+                        independent_context,
+                        &mut child.positioning_context,
+                        &mut child.child_fragments,
+                        &inputs,
+                        &content_box_sizes,
+                        content_box_known_dimensions,
+                        pb_sum,
+                        preferred_aspect_ratio,
+                    );
+                }
+
                 // TODO: pass min- and max- size
                 let tentative_block_size = content_box_known_dimensions
                     .height
@@ -323,6 +339,99 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         child.taffy_baselines = output.baselines;
         output
     }
+}
+
+/// Sizes and lays out a grid item whose writing mode is orthogonal to the container's.
+/// Taffy works in the container's axes, so the item's width is its block size and its
+/// height its inline size. <https://drafts.csswg.org/css-writing-modes/#orthogonal-flows>
+#[allow(clippy::too_many_arguments)]
+fn layout_orthogonal_grid_item(
+    layout_context: &LayoutContext,
+    content_box_size_override: &ContainingBlock,
+    specific_layout_info: &mut Option<SpecificLayoutInfo>,
+    independent_context: &IndependentFormattingContext,
+    positioning_context: &mut PositioningContext,
+    child_fragments: &mut Vec<Fragment>,
+    inputs: &taffy::LayoutInput,
+    content_box_sizes: &LogicalVec2<Sizes>,
+    content_box_known_dimensions: taffy::Size<Option<f32>>,
+    pb_sum: LogicalVec2<f32>,
+    preferred_aspect_ratio: Option<AspectRatio>,
+) -> taffy::LayoutOutput {
+    let style = independent_context.style();
+    let is_table = independent_context.layout_style().is_table();
+    let own_block_size = content_box_known_dimensions
+        .width
+        .map(Au::from_f32_px)
+        .map_or_else(SizeConstraint::default, SizeConstraint::Definite);
+    let own_inline_size = match content_box_known_dimensions.height {
+        Some(height) => Au::from_f32_px(height),
+        None => {
+            let (_, min_size, max_size) = content_box_sizes.block.resolve_each(
+                Size::FitContent,
+                Au::zero,
+                None,
+                ContentSizes::zero,
+                is_table,
+            );
+            independent_context.orthogonal_inline_size(
+                layout_context,
+                SizeConstraint::MinMax(min_size, max_size),
+                || {
+                    let available = match inputs.available_space.height {
+                        taffy::AvailableSpace::Definite(height) => Au::from_f32_px(height),
+                        _ => independent_context.initial_containing_block_extent(layout_context),
+                    };
+                    (available - Au::from_f32_px(pb_sum.block)).max(Au::zero())
+                },
+                own_block_size,
+            )
+        },
+    };
+    let lazy_own_block_size = match content_box_known_dimensions.width {
+        Some(width) => Au::from_f32_px(width).into(),
+        None => LazySize::new(
+            &content_box_sizes.inline,
+            LogicalAxis::Block,
+            Size::FitContent,
+            Au::zero,
+            None,
+            is_table,
+        ),
+    };
+    let own_containing_block = ContainingBlock {
+        size: ContainingBlockSize {
+            inline: own_inline_size,
+            block: own_block_size,
+        },
+        style,
+    };
+    let perform_layout = inputs.run_mode != RunMode::ComputeSize;
+    let mut measure_positioning_context = PositioningContext::default();
+    let (layout, _) = independent_context.layout_and_is_cached(
+        layout_context,
+        if perform_layout {
+            *positioning_context = PositioningContext::default();
+            positioning_context
+        } else {
+            &mut measure_positioning_context
+        },
+        &own_containing_block,
+        content_box_size_override,
+        preferred_aspect_ratio,
+        &lazy_own_block_size,
+    );
+    let width = lazy_own_block_size.resolve(|| layout.content_block_size);
+    let computed_size = taffy::Size {
+        width: width.to_f32_px() + pb_sum.inline,
+        height: own_inline_size.to_f32_px() + pb_sum.block,
+    };
+    if perform_layout {
+        *child_fragments = layout.fragments;
+        *specific_layout_info = layout.specific_layout_info;
+    }
+    // An orthogonal item has no baselines in the container's block axis.
+    taffy::LayoutOutput::from_outer_size(inputs.known_dimensions.unwrap_or(computed_size))
 }
 
 impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {

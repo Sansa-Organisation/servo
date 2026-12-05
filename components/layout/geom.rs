@@ -255,9 +255,11 @@ impl<T: Copy + Neg<Output = T>> LogicalVec2<T> {
                 PhysicalVec::new(-self.inline, self.block)
             }
         } else if mode.is_inline_tb() {
+            // The block axis runs to the right while laying out, also in `vertical-rl` (see
+            // `LogicalRect::as_physical`).
             PhysicalVec::new(self.block, self.inline)
         } else {
-            PhysicalVec::new(-self.block, self.inline)
+            PhysicalVec::new(self.block, -self.inline)
         }
     }
 }
@@ -559,10 +561,19 @@ impl LogicalRect<Au> {
             containing_block.style.writing_mode
         });
         let (x, y, width, height) = if mode.is_vertical() {
-            // TODO: Bottom-to-top writing modes are not supported.
+            // Blocks are placed from the left here, also when they progress right to left
+            // (`vertical-rl`): a container's block size isn't known until its contents are laid
+            // out, so `BoxFragment::new` mirrors the contents of a `vertical-rl` box once it is
+            // (see `mirror_for_vertical_rl`). The inline axis may run bottom to top.
+            let y = match containing_block {
+                Some(containing_block) if !mode.is_inline_tb() => {
+                    containing_block.size.inline - self.max_inline_position()
+                },
+                _ => self.start_corner.inline,
+            };
             (
                 self.start_corner.block,
-                self.start_corner.inline,
+                y,
                 self.size.block,
                 self.size.inline,
             )
@@ -640,10 +651,15 @@ pub(crate) trait ToLogicalWithContainingBlock<LogicalType> {
 impl ToLogicalWithContainingBlock<LogicalVec2<Au>> for PhysicalPoint<Au> {
     fn to_logical(&self, containing_block: &ContainingBlock) -> LogicalVec2<Au> {
         let writing_mode = containing_block.style.writing_mode;
-        // TODO: Bottom-to-top and right-to-left vertical writing modes are not supported yet.
+        // The block axis runs to the right while laying out, also in `vertical-rl` (see
+        // `LogicalRect::as_physical`).
         if writing_mode.is_vertical() {
             LogicalVec2 {
-                inline: self.y,
+                inline: if writing_mode.is_inline_tb() {
+                    self.y
+                } else {
+                    containing_block.size.inline - self.y
+                },
                 block: self.x,
             }
         } else {
@@ -668,11 +684,16 @@ impl ToLogicalWithContainingBlock<LogicalRect<Au>> for PhysicalRect<Au> {
 
         let writing_mode = containing_block.style.writing_mode;
         if writing_mode.is_vertical() {
-            // TODO: Bottom-to-top and right-to-left vertical writing modes are not supported yet.
+            // The block axis runs to the right while laying out, also in `vertical-rl` (see
+            // `LogicalRect::as_physical`).
             inline = self.size.height;
             block = self.size.width;
             block_start = self.origin.x;
-            inline_start = self.origin.y;
+            inline_start = if writing_mode.is_inline_tb() {
+                self.origin.y
+            } else {
+                containing_block.size.inline - (self.origin.y + self.size.height)
+            };
         } else {
             inline = self.size.width;
             block = self.size.height;
