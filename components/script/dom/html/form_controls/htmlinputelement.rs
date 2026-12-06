@@ -2233,6 +2233,13 @@ impl HTMLInputElement {
         }
     }
 
+    /// Kroma patch: the user picked `color` in a color picker that stays open.
+    pub(crate) fn handle_color_picker_input(&self, cx: &mut JSContext, color: RgbColor) {
+        if let InputType::Color(ref color_input_type) = *self.input_type() {
+            color_input_type.handle_color_picker_input(cx, self, color)
+        }
+    }
+
     pub(crate) fn handle_file_picker_response(
         &self,
         cx: &mut JSContext,

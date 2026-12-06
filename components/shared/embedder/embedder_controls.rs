@@ -213,6 +213,10 @@ pub struct SelectElementRequest {
 pub enum EmbedderControlResponse {
     SelectElement(Vec<usize>),
     ColorPicker(Option<RgbColor>),
+    /// Kroma patch: the user picked a color in a [`EmbedderControlRequest::ColorPicker`] that
+    /// stays open (the page gets `input`); [`Self::ColorPicker`] closes it (the page gets
+    /// `change` if the color differs from when it opened).
+    ColorPickerInput(RgbColor),
     FilePicker(Option<Vec<SelectedFile>>),
     ContextMenu(Option<ContextMenuAction>),
     /// Kroma patch: the platform drag session of a [`EmbedderControlRequest::Drag`] ended, with

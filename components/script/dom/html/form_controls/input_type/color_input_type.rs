@@ -25,7 +25,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
-use crate::dom::html::form_controls::input_type::{SpecificInputActivationType, SpecificInputType};
+use crate::dom::html::form_controls::input_type::{SpecificInputActivationType, SpecificInputType, ValueChangeEvents};
 use crate::dom::htmlformelement::HTMLFormElement;
 use crate::dom::input_type::text_input_widget::TextInputWidget;
 use crate::dom::node::{Node, NodeTraits, UnbindContext};
@@ -37,27 +37,52 @@ use crate::dom::text_control::TextControlElement;
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ColorInputType {
     shadow_tree: DomRefCell<Option<ColorInputShadowTree>>,
+    /// Kroma patch: the value when the picker was shown, so closing it fires `change` only if
+    /// the user picked another color.
+    value_at_open: DomRefCell<Option<DOMString>>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ColorInputActivation;
 
 impl ColorInputType {
+    /// The picker closed with `response` (none: the default color). Kroma patch: as in other
+    /// browsers, the input gets `input` if this changes its value, and `change` if its value
+    /// differs from when the picker opened.
     pub(crate) fn handle_color_picker_response(
         &self,
         cx: &mut js::context::JSContext,
         input: &HTMLInputElement,
         response: Option<RgbColor>,
     ) {
-        let Some(selected_color) = response else {
-            return;
-        };
+        if let Some(selected_color) = response {
+            self.take_color(cx, input, selected_color);
+        }
+        let value_at_open = self.value_at_open.borrow_mut().take();
+        if value_at_open.is_some_and(|value| value != input.Value()) {
+            input.fire_value_change_events(cx, ValueChangeEvents::Change);
+        }
+    }
 
-        let formatted_color = format!(
-            "#{:0>2x}{:0>2x}{:0>2x}",
-            selected_color.red, selected_color.green, selected_color.blue
-        );
+    /// Kroma patch: the user picked `color` and the picker stays open: the input takes it and
+    /// gets `input`.
+    pub(crate) fn handle_color_picker_input(
+        &self,
+        cx: &mut js::context::JSContext,
+        input: &HTMLInputElement,
+        color: RgbColor,
+    ) {
+        self.take_color(cx, input, color);
+    }
+
+    /// Set the input's value to `color` as the user did, firing `input` if it changed.
+    fn take_color(&self, cx: &mut js::context::JSContext, input: &HTMLInputElement, color: RgbColor) {
+        let formatted_color = format!("#{:0>2x}{:0>2x}{:0>2x}", color.red, color.green, color.blue);
+        if input.Value().str() == formatted_color.as_str() {
+            return;
+        }
         let _ = input.SetValue(cx, formatted_color.into());
+        input.fire_value_change_events(cx, ValueChangeEvents::Input);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-a-color-well-control-color>
@@ -185,6 +210,8 @@ impl SpecificInputType for ColorInputType {
             green: (current_color.components.1 * 255.0).round() as u8,
             blue: (current_color.components.2 * 255.0).round() as u8,
         };
+        // Kroma patch: remember the value, for `change` when the picker closes.
+        *self.value_at_open.borrow_mut() = Some(current_value.clone());
         document.embedder_controls().show_embedder_control(
             cx,
             ControlElement::ColorInput(Dom::from_ref(input)),

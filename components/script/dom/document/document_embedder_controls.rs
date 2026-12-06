@@ -225,6 +225,18 @@ impl DocumentEmbedderControls {
         assert_eq!(self.window.pipeline_id(), id.pipeline_id);
         assert_eq!(self.window.webview_id(), id.webview_id);
 
+        // Kroma patch: a color picker that changes continuously stays open.
+        if let EmbedderControlResponse::ColorPickerInput(color) = response {
+            let input = match self.visible_elements.borrow().get(&id.index.into()) {
+                Some(ControlElement::ColorInput(input)) => Some(DomRoot::from_ref(&**input)),
+                _ => None,
+            };
+            if let Some(input) = input.filter(|input| input.owner_document().is_active()) {
+                input.handle_color_picker_input(cx, color);
+            }
+            return;
+        }
+
         rooted!(&in(cx) let visible_element = self.visible_elements.borrow_mut().remove(&id.index.into()));
 
         let Some(element) = &*visible_element else {

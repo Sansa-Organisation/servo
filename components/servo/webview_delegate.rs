@@ -627,6 +627,18 @@ impl ColorPicker {
                 EmbedderControlResponse::ColorPicker(self.current_color),
             ));
     }
+
+    /// Kroma patch: the user picked `color` and the picker stays open, as when a color panel
+    /// changes continuously. The page's input takes the color and gets an `input` event;
+    /// [`Self::submit`] (or dropping the picker) closes it later.
+    pub fn update(&mut self, color: RgbColor) {
+        self.current_color = Some(color);
+        self.constellation_proxy
+            .send(EmbedderToConstellationMessage::EmbedderControlResponse(
+                self.id,
+                EmbedderControlResponse::ColorPickerInput(color),
+            ));
+    }
 }
 
 impl Drop for ColorPicker {
