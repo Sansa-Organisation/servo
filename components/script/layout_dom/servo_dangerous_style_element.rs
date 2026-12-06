@@ -648,7 +648,10 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
                 old_text.overflow_wrap != new_text.overflow_wrap ||
                 old_text.letter_spacing != new_text.letter_spacing ||
                 old_text.word_spacing != new_text.word_spacing ||
-                old_text.text_rendering != new_text.text_rendering
+                old_text.text_rendering != new_text.text_rendering ||
+                // Kroma patch: combined text (`text-combine-upright`) is segmented and shaped on
+                // its own.
+                old_text.text_combine_upright != new_text.text_combine_upright
             {
                 return true;
             }

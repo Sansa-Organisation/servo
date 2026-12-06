@@ -21,6 +21,7 @@ use style::Zero;
 use style::logical_geometry::WritingMode;
 use style::computed_values::font_kerning::T as FontKerning;
 use style::computed_values::font_variant_position::T as FontVariantPosition;
+use style::computed_values::text_combine_upright::T as TextCombineUpright;
 use style::computed_values::text_rendering::T as TextRendering;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::font_face::FontLanguageOverride;
@@ -28,6 +29,7 @@ use style::properties::ComputedValues;
 use style::values::computed::{
     FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
 };
+use style::values::generics::font::{FeatureTagValue, FontSettings, FontTag};
 use unicode_bidi::Level;
 use unicode_script::Script;
 
@@ -63,6 +65,9 @@ pub(crate) struct FontAndScriptInfo {
     /// Whether the segment is set upright in a vertical line (shaped top to bottom), rather than
     /// turned sideways like horizontal text. See [`upright_in_vertical_text`].
     pub upright: bool,
+    /// Kroma patch: for combined text (`text-combine-upright: all` in a vertical line), the
+    /// number of characters set horizontally in one upright 1em cell. See [`combines_text`].
+    pub combined: Option<u32>,
     /// The rest of the font information which is never modified.
     #[conditional_malloc_size_of]
     pub font_info: Arc<FontInfo>,
@@ -76,6 +81,7 @@ impl FontAndScriptInfo {
         Self {
             script: Script::Common,
             upright: false,
+            combined: None,
             font_info: Arc::new(FontInfo::simple_for_font(font)),
         }
     }
@@ -151,15 +157,21 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
         // From https://www.w3.org/TR/css-text-3/#cursive-script:
         // Cursive scripts do not admit gaps between their letters for either
         // justification or letter-spacing.
+        // Kroma patch: combined text ignores letter and word spacing (CSS Writing Modes 3
+        // § 9.1.2).
         let letter_spacing = info
             .font_info
             .letter_spacing
-            .filter(|_| !is_cursive_script(info.script));
+            .filter(|_| !is_cursive_script(info.script) && info.combined.is_none());
         if letter_spacing.is_some() {
             ligatures = FontVariantLigatures::NONE;
         };
         let letter_spacing = letter_spacing.unwrap_or(Au::zero());
-        let word_spacing = info.font_info.word_spacing.unwrap_or(Au::zero());
+        let word_spacing = info
+            .font_info
+            .word_spacing
+            .filter(|_| info.combined.is_none())
+            .unwrap_or(Au::zero());
         if info.font_info.text_rendering == TextRendering::Optimizespeed {
             ligatures = FontVariantLigatures::NONE;
             flags.insert(ShapingFlags::DISABLE_KERNING_SHAPING_FLAG)
@@ -178,7 +190,7 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
             ligatures,
             numeric: info.font_info.numeric,
             east_asian: info.font_info.east_asian,
-            feature_settings: info.font_info.feature_settings.clone(),
+            feature_settings: combined_feature_settings(info),
             position: info.font_info.position,
             flags,
             alternates: info.font_info.alternates.clone(),
@@ -267,6 +279,7 @@ impl TextRunSegment {
             self.info = FontAndScriptInfo {
                 script: new_script,
                 upright: self.info.upright,
+                combined: self.info.combined,
                 font_info: self.info.font_info.clone(),
             };
         }
@@ -283,6 +296,22 @@ impl TextRunSegment {
         if self.break_at_start && soft_wrap_policy == SegmentStartSoftWrapPolicy::FollowLinebreaker
         {
             soft_wrap_policy = SegmentStartSoftWrapPolicy::Force;
+        }
+
+        // Kroma patch: combined text is one unbreakable item, with the line breaker's opportunity
+        // before it and none inside.
+        if self.info.combined.is_some() {
+            if soft_wrap_policy == SegmentStartSoftWrapPolicy::Force {
+                ifc.process_soft_wrap_opportunity();
+            }
+            let run_start = text_run.run_data.character_range_in_ifc_text.start;
+            ifc.push_combined_text_to_unbreakable_segment(
+                self.runs.clone(),
+                text_run,
+                &self.info,
+                self.character_range.start - run_start..self.character_range.end - run_start,
+            );
+            return;
         }
 
         let mut character_range_start = self.character_range.start;
@@ -581,6 +610,11 @@ impl TextRun {
             &formatting_context_text[Utf8CodeUnits::to_usize_range(&self.text_range)];
         let char_iterator = TwoCharsAtATimeIterator::new(text_run_text.chars());
 
+        // Kroma patch: the characters of this run set in one upright cell, if any.
+        let combined = combines_text(parent_style)
+            .then(|| combined_character_range(text_run_text))
+            .flatten();
+
         // The next bytes index of the character within the entire inline formatting context's text.
         let mut next_byte_index = self.text_range.start;
         for (relative_character_index, (character, next_character)) in char_iterator.enumerate() {
@@ -590,6 +624,67 @@ impl TextRun {
 
             let current_byte_index = next_byte_index;
             next_byte_index += Utf8CodeUnits::length_of_char(character);
+
+            // Kroma patch: combined text is one segment, started at its first character.
+            if let Some(combined) = &combined &&
+                combined.contains(&relative_character_index)
+            {
+                if relative_character_index == combined.start {
+                    finish_current_segment(&mut current, &mut results);
+                    let combined_text: String = text_run_text
+                        .chars()
+                        .skip(combined.start)
+                        .take(combined.len())
+                        .collect();
+                    let Some(font) = combined_font(
+                        layout_context,
+                        &font_group,
+                        &combined_text,
+                        language,
+                    ) else {
+                        continue;
+                    };
+                    let alternates = layout_context
+                        .font_context
+                        .resolve_font_variant_alternate_identifiers_for(
+                            &font,
+                            &alternates,
+                            layout_context.style_context.stylist,
+                        );
+                    let info = FontAndScriptInfo {
+                        script: combined_text
+                            .chars()
+                            .map(Script::from)
+                            .find(|script| script_is_specific(*script))
+                            .unwrap_or(Script::Common),
+                        upright: false,
+                        combined: Some(combined.len() as u32),
+                        font_info: Arc::new(FontInfo {
+                            font,
+                            bidi_level: bidi_levels.level(current_byte_index.into()),
+                            language: language_for_shaping,
+                            word_spacing,
+                            letter_spacing,
+                            text_rendering,
+                            kerning,
+                            ligatures,
+                            numeric,
+                            east_asian,
+                            feature_settings: feature_settings.clone(),
+                            alternates,
+                            position,
+                        }),
+                    };
+                    let byte_length = Utf8CodeUnits(combined_text.len() as u32);
+                    let character_length = Utf32CodeUnits(combined.len() as u32);
+                    results.push(TextRunItem::TextSegment(Box::new(TextRunSegment::new(
+                        info,
+                        current_byte_index..current_byte_index + byte_length,
+                        current_character_index..current_character_index + character_length,
+                    ))));
+                }
+                continue;
+            }
 
             if character == '\n' {
                 finish_current_segment(&mut current, &mut results);
@@ -673,6 +768,7 @@ impl TextRun {
             let info = FontAndScriptInfo {
                 script,
                 upright: upright.unwrap_or_else(|| upright_in_vertical_text(character, writing_mode)),
+                combined: None,
                 font_info: Arc::new(FontInfo {
                     font,
                     bidi_level,
@@ -836,6 +932,84 @@ pub(crate) fn upright_in_vertical_text(character: char, writing_mode: WritingMod
     !matches!(
         unicode_vo::char_orientation(character),
         unicode_vo::Orientation::Rotated
+    )
+}
+
+/// Kroma patch: whether text in `style` is combined: `text-combine-upright: all` in a
+/// `vertical-rl` or `vertical-lr` line (not `sideways-*`, as in Gecko). Combined text is set
+/// horizontally in one upright 1em cell (tate-chū-yoko).
+/// <https://drafts.csswg.org/css-writing-modes-3/#text-combine-upright>
+pub(crate) fn combines_text(style: &ComputedValues) -> bool {
+    use style::computed_values::writing_mode::T as WritingModeProperty;
+    style.get_inherited_text().text_combine_upright == TextCombineUpright::All &&
+        matches!(
+            style.get_inherited_box().writing_mode,
+            WritingModeProperty::VerticalRl | WritingModeProperty::VerticalLr
+        )
+}
+
+/// Kroma patch: the characters of a combined text run that are composed: from its first
+/// character that isn't white space to its last. The white space around them stays ordinary
+/// text, so it collapses and hangs as usual.
+fn combined_character_range(text: &str) -> Option<Range<usize>> {
+    let is_white_space =
+        |character: char| matches!(character, ' ' | '\t' | '\n' | '\r' | '\u{c}');
+    let start = text.chars().position(|character| !is_white_space(character))?;
+    let from_end = text
+        .chars()
+        .rev()
+        .position(|character| !is_white_space(character))?;
+    Some(start..text.chars().count() - from_end)
+}
+
+/// Kroma patch: the font combined text is set in: one font, since the composition is scaled as
+/// one. That is the first character's font, or the font list's first font, if it has every
+/// character, else the first character's font.
+fn combined_font(
+    layout_context: &LayoutContext,
+    font_group: &fonts::FontGroup,
+    text: &str,
+    language: Language,
+) -> Option<FontRef> {
+    let mut characters = text.chars();
+    let first = characters.next()?;
+    let has_every_character =
+        |font: &FontRef| text.chars().all(|character| font.has_glyph_for(character));
+    let first_font = font_group.find_by_codepoint(
+        &layout_context.font_context,
+        first,
+        characters.next(),
+        language,
+    );
+    if first_font.as_ref().is_some_and(has_every_character) {
+        return first_font;
+    }
+    font_group
+        .first(&layout_context.font_context)
+        .filter(has_every_character)
+        .or(first_font)
+        .or_else(|| font_group.first(&layout_context.font_context))
+}
+
+/// Kroma patch: the font features combined text is shaped with: for two, three or four
+/// characters the font's width variants (CSS Writing Modes 3 § 9.1.3: required where the font
+/// has them), then the author's `font-feature-settings`, which win. Other text is shaped with the
+/// author's alone.
+fn combined_feature_settings(info: &FontAndScriptInfo) -> FontFeatureSettings {
+    let author = &info.font_info.feature_settings;
+    let width_variant = match info.combined {
+        Some(2) => *b"hwid",
+        Some(3) => *b"twid",
+        Some(4) => *b"qwid",
+        _ => return author.clone(),
+    };
+    FontSettings(
+        std::iter::once(FeatureTagValue {
+            tag: FontTag(u32::from_be_bytes(width_variant)),
+            value: 1,
+        })
+        .chain(author.0.iter().cloned())
+        .collect(),
     )
 }
 

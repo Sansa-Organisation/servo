@@ -617,6 +617,11 @@ impl LineUnderConstruction {
             .iter()
             .rev()
             .filter_map(|item| match item {
+                // Kroma patch: combined text is one glyph, with no opportunities inside.
+                LineItem::TextRun(_, text_run) if text_run.info.combined.is_some() => {
+                    saw_content = true;
+                    None
+                },
                 LineItem::TextRun(_, text_run) => Some(
                     text_run
                         .text
@@ -1836,10 +1841,82 @@ impl InlineFormattingContextLayout<'_> {
         info: &FontAndScriptInfo,
         character_range: Range<Utf32CodeUnits>,
     ) {
+        let block_contribution = self.text_block_contribution(info, !slice.all_removable());
+
+        let mut segment_flags = SegmentContentFlags::empty();
+        if slice.has_non_hangable_non_removable_content() {
+            segment_flags.insert(SegmentContentFlags::IncorporateTrailingWhiteSpace);
+        }
+        if !slice.all_removable() {
+            segment_flags.insert(SegmentContentFlags::Contentful);
+        }
+
+        self.update_unbreakable_segment_for_new_content(
+            &block_contribution,
+            slice.total_advance(),
+            slice.hangable_advance(),
+            slice.removable_advance(),
+            segment_flags,
+        );
+
+        let current_inline_box_identifier = self.current_inline_box_identifier();
+        self.push_line_item_to_unbreakable_segment(LineItem::TextRun(
+            current_inline_box_identifier,
+            TextRunLineItem {
+                text: vec![slice],
+                text_fragment_run_data: text_run.run_data.clone(),
+                base_fragment_info: text_run.base_fragment_info,
+                info: info.clone(),
+                character_range_in_dom_node: character_range,
+                is_empty_for_text_cursor: false,
+            },
+        ));
+    }
+
+    /// Kroma patch: push combined text (`text-combine-upright: all`, see
+    /// [`text_run::combines_text`]): one item, 1em along the line whatever its glyphs' advance,
+    /// with nothing to collapse or hang.
+    pub(super) fn push_combined_text_to_unbreakable_segment(
+        &mut self,
+        slices: Vec<Arc<ShapedTextSlice>>,
+        text_run: &TextRun,
+        info: &FontAndScriptInfo,
+        character_range: Range<Utf32CodeUnits>,
+    ) {
+        let block_contribution = self.text_block_contribution(info, true);
+        self.update_unbreakable_segment_for_new_content(
+            &block_contribution,
+            info.font_info.font.metrics().em_size,
+            Au::zero(),
+            Au::zero(),
+            SegmentContentFlags::IncorporateTrailingWhiteSpace | SegmentContentFlags::Contentful,
+        );
+
+        let current_inline_box_identifier = self.current_inline_box_identifier();
+        self.push_line_item_to_unbreakable_segment(LineItem::TextRun(
+            current_inline_box_identifier,
+            TextRunLineItem {
+                text: slices,
+                text_fragment_run_data: text_run.run_data.clone(),
+                base_fragment_info: text_run.base_fragment_info,
+                info: info.clone(),
+                character_range_in_dom_node: character_range,
+                is_empty_for_text_cursor: false,
+            },
+        ));
+    }
+
+    /// The block size text in `info`'s font adds to the line: the strut in quirks mode, for
+    /// `contentful` text, and its font's metrics if they differ from its inline box's.
+    fn text_block_contribution(
+        &self,
+        info: &FontAndScriptInfo,
+        contentful: bool,
+    ) -> LineBlockSizes {
         let mut block_contribution = LineBlockSizes::zero();
         let quirks_mode = self.layout_context.style_context.quirks_mode() != QuirksMode::NoQuirks;
         let current_inline_container_state = self.current_inline_container_state();
-        if quirks_mode && !slice.all_removable() {
+        if quirks_mode && contentful {
             // Normally, the strut is incorporated into the nested block size. In quirks mode though
             // if we find any text that isn't collapsed whitespace, we need to incorporate the strut.
             // TODO(mrobinson): This isn't quite right for situations where collapsible white space
@@ -1871,35 +1948,7 @@ impl InlineFormattingContextLayout<'_> {
                 .adjust_for_baseline_offset(current_inline_container_state.baseline_offset);
             block_contribution.max_assign(&font_block_conribution);
         }
-
-        let mut segment_flags = SegmentContentFlags::empty();
-        if slice.has_non_hangable_non_removable_content() {
-            segment_flags.insert(SegmentContentFlags::IncorporateTrailingWhiteSpace);
-        }
-        if !slice.all_removable() {
-            segment_flags.insert(SegmentContentFlags::Contentful);
-        }
-
-        self.update_unbreakable_segment_for_new_content(
-            &block_contribution,
-            slice.total_advance(),
-            slice.hangable_advance(),
-            slice.removable_advance(),
-            segment_flags,
-        );
-
-        let current_inline_box_identifier = self.current_inline_box_identifier();
-        self.push_line_item_to_unbreakable_segment(LineItem::TextRun(
-            current_inline_box_identifier,
-            TextRunLineItem {
-                text: vec![slice],
-                text_fragment_run_data: text_run.run_data.clone(),
-                base_fragment_info: text_run.base_fragment_info,
-                info: info.clone(),
-                character_range_in_dom_node: character_range,
-                is_empty_for_text_cursor: false,
-            },
-        ));
+        block_contribution
     }
 
     /// If the current line is empty and this [`InlineFormattingContext`] has a selection, push an
@@ -3435,6 +3484,18 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         // > sizes derived thereof.
         let hangable_characters_count_for_max_content =
             parent_style.white_space_may_hang_conditionally();
+
+        // Kroma patch: combined text is 1em along the line, unbreakable, as in layout
+        // (`push_combined_text_to_unbreakable_segment`).
+        if segment.info.combined.is_some() {
+            if can_wrap && break_at_start {
+                self.line_break_opportunity();
+            }
+            self.commit_pending_opening_pbm_for_inline_boxes();
+            self.commit_pending_whitespace();
+            self.add_inline_size(segment.info.font_info.font.metrics().em_size);
+            return;
+        }
 
         for (run_index, run) in segment.runs.iter().enumerate() {
             // Break before each unbreakable run in this TextRun, except the first unless the

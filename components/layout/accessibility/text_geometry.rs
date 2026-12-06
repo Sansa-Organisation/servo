@@ -180,7 +180,18 @@ pub(super) fn in_line_order(lines: Vec<Rect>, axis: LineAxis) -> (Vec<Rect>, Vec
 /// ligature's advance shared by its characters, right-to-left text included): (its index in the
 /// run's transformed text, where it starts along the line, its width). Along the line is x, or y
 /// in vertical text; a character starts at its min edge, whichever way it reads.
+///
+/// Combined text (`text-combine-upright: all`) is one cell of its vertical line: its characters
+/// share the cell along the line, in order, since a line's characters only have positions along it.
 pub(super) fn character_boxes(text: &TextFragment, rect: Rect) -> Vec<(usize, f64, f64)> {
+    if text.combined.is_some() {
+        let characters = &text.character_range_in_dom_node;
+        let count = (characters.end.0 - characters.start.0).max(1) as usize;
+        let width = rect.height() / count as f64;
+        return (0..count)
+            .map(|offset| (characters.start.0 as usize + offset, rect.y0 + width * offset as f64, width))
+            .collect();
+    }
     let direction = text.line_direction();
     let mut boxes = Vec::new();
     for cluster in text.glyph_clusters() {

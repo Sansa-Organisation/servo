@@ -427,6 +427,11 @@ impl<'a> ShapingQueue<'a> {
             return false;
         }
 
+        // Kroma patch: combined text is shaped on its own, with its own width variants.
+        if last.info.combined.is_some() || text.info.combined.is_some() {
+            return false;
+        }
+
         // The `FontInfo`s of the batch and the new text need to match exactly to shape
         // together.
         if !Arc::ptr_eq(&last.info.font_info, &text.info.font_info) &&

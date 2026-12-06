@@ -1312,10 +1312,20 @@ impl Fragment {
             PhysicalPoint::new(Au::zero(), local_baseline - metrics.ascent),
             PhysicalSize::new(rect.size.height, rect.size.width),
         );
+        // Kroma patch: combined text's glyphs start where its composition is centred across the
+        // cell, on a baseline that centres them in it.
+        let combined = fragment
+            .combined_placement(rect.width())
+            .map(|(offset, scale)| {
+                let centre_y = rect.min_y() + rect.height().scale_by(0.5);
+                let baseline_y = centre_y + (metrics.ascent - metrics.descent).scale_by(0.5);
+                (PhysicalPoint::new(rect.min_x() + offset, baseline_y), scale)
+            });
         let vertical = VerticalText {
             physical_rect: rect,
             clockwise,
             upright_at: fragment.upright.then_some(central_x),
+            combined,
         };
         builder.turned_spatial_id = Some(turned);
         Self::build_display_list_for_text(
@@ -1424,16 +1434,71 @@ impl Fragment {
             );
         }
 
-        match vertical.and_then(|vertical| Some((vertical, vertical.upright_at?))) {
-            Some((vertical, central_x)) => {
-                // Upright glyphs are painted where they are on the page, so their shadows' offsets
-                // aren't turned.
+        let page_glyphs = vertical.and_then(|vertical| {
+            if let Some((pen, scale)) = vertical.combined {
+                return Some((vertical, PageGlyphs::Combined { pen, scale }));
+            }
+            Some((vertical, PageGlyphs::Upright { central_x: vertical.upright_at? }))
+        });
+        match page_glyphs {
+            Some((vertical, page_glyphs)) => {
+                // Upright and combined glyphs are painted where they are on the page, so their
+                // shadows' offsets aren't turned.
                 let turned = builder.turned_spatial_id.take();
                 if !shadows.0.is_empty() {
                     builder.wr().pop_all_shadows();
                 }
-                let physical_common =
-                    builder.common_properties(state, timing_bounds, &parent_style);
+                // Kroma patch: combined glyphs are painted unrotated, in a frame at their pen that
+                // scales them horizontally to fit their cell.
+                let (bounds, x_scale) = match page_glyphs {
+                    PageGlyphs::Upright { central_x } => {
+                        collect_upright_glyphs(
+                            &mut builder.glyph_buffer,
+                            &fragment.glyphs,
+                            PhysicalPoint::new(central_x, vertical.physical_rect.min_y()),
+                            fragment.justification_adjustment,
+                        );
+                        (timing_bounds, 1.0)
+                    },
+                    PageGlyphs::Combined { pen, scale } => {
+                        let parent = builder.spatial_id(state.spatial_id);
+                        let scaled = builder.wr().push_reference_frame(
+                            LayoutPoint::new(pen.x.to_f32_px(), pen.y.to_f32_px()),
+                            parent,
+                            TransformStyle::Flat,
+                            PropertyBinding::Value(wr::units::LayoutTransform::scale(
+                                scale, 1.0, 1.0,
+                            )),
+                            wr::ReferenceFrameKind::Transform {
+                                is_2d_scale_translation: true,
+                                should_snap: false,
+                                paired_with_perspective: false,
+                            },
+                        );
+                        builder.wr().pop_reference_frame();
+                        builder.turned_spatial_id = Some(scaled);
+                        let (largest_advance, _) = collect_glyphs(
+                            &mut builder.glyph_buffer,
+                            &fragment.glyphs,
+                            PhysicalPoint::zero(),
+                            Au::zero(),
+                            None,
+                        );
+                        let advance: Au =
+                            fragment.glyphs.iter().map(|slice| slice.total_advance()).sum();
+                        let metrics = &fragment.font_metrics;
+                        let bounds = PhysicalRect::new(
+                            PhysicalPoint::new(-largest_advance * 2, -metrics.ascent),
+                            PhysicalSize::new(
+                                advance + largest_advance * 4,
+                                metrics.ascent + metrics.descent,
+                            ),
+                        )
+                        .to_webrender();
+                        (bounds, scale)
+                    },
+                };
+                let physical_common = builder.common_properties(state, bounds, &parent_style);
                 for shadow in shadows.0.iter().rev() {
                     builder.wr().push_shadow(
                         &wr::SpaceAndClipInfo {
@@ -1441,22 +1506,19 @@ impl Fragment {
                             clip_chain_id: physical_common.clip_chain_id,
                         },
                         wr::Shadow {
-                            offset: LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px()),
+                            offset: LayoutVector2D::new(
+                                shadow.horizontal.px() / x_scale,
+                                shadow.vertical.px(),
+                            ),
                             color: rgba(shadow.color.resolve_to_absolute(&color)),
                             blur_radius: shadow.blur.px(),
                         },
                         true, /* should_inflate */
                     );
                 }
-                collect_upright_glyphs(
-                    &mut builder.glyph_buffer,
-                    &fragment.glyphs,
-                    PhysicalPoint::new(central_x, vertical.physical_rect.min_y()),
-                    fragment.justification_adjustment,
-                );
                 builder.webrender_display_list_builder.push_text(
                     &physical_common,
-                    timing_bounds,
+                    bounds,
                     &builder.glyph_buffer,
                     fragment.font_key,
                     rgba(color),
@@ -1772,7 +1834,14 @@ impl Fragment {
 
         let parent_style = fragment.style();
         if !selection_character_range.is_empty() {
-            let selection_rect = if vertical {
+            // Kroma patch: part of combined text is selected inside its cell; all of it across
+            // the whole line, as the vertical text around it is.
+            let partly_selected_combined_text = fragment.combined.is_some() &&
+                (fragment.character_range_in_dom_node.start < selection_character_range.start ||
+                    selection_character_range.end < fragment.character_range_in_dom_node.end);
+            let selection_rect = if partly_selected_combined_text {
+                span
+            } else if vertical || fragment.combined.is_some() {
                 Rect::new(
                     Point2D::new(line_box_rect.min_x(), span.min_y()),
                     Size2D::new(line_box_rect.width(), span.height()),
@@ -1814,7 +1883,23 @@ impl Fragment {
             return;
         }
 
-        let insertion_point_rect = if vertical {
+        // Kroma patch: inside combined text's cell the caret is upright, as tall as the cell; at
+        // either end of it, across the vertical line at the cell's edge.
+        let combined_text_edge =
+            fragment.combined_text_edge(fragment_rect, selection_character_range.start);
+        let insertion_point_rect = if let Some(edge) = combined_text_edge {
+            let y = if edge.min_y() > fragment_rect.min_y() {
+                edge.min_y() - INSERTION_POINT_LOGICAL_WIDTH
+            } else {
+                edge.min_y()
+            };
+            Rect::new(
+                Point2D::new(edge.min_x(), y),
+                Size2D::new(edge.width(), INSERTION_POINT_LOGICAL_WIDTH),
+            )
+        } else if fragment.combined.is_some() {
+            Rect::new(span.origin, Size2D::new(INSERTION_POINT_LOGICAL_WIDTH, span.height()))
+        } else if vertical {
             // Across the line: as wide as the fragment.
             Rect::new(
                 span.origin,
@@ -2757,6 +2842,19 @@ struct VerticalText {
     clockwise: bool,
     /// For upright glyphs: the x of the line's central baseline, which they are centred on.
     upright_at: Option<Au>,
+    /// Kroma patch: for combined text, where its glyphs' pen starts on the page and their
+    /// horizontal scale. See [`TextFragment::combined_placement`].
+    combined: Option<(PhysicalPoint<Au>, f32)>,
+}
+
+/// Kroma patch: vertical text glyphs painted where they are on the page rather than in the
+/// turned frame.
+#[derive(Clone, Copy)]
+enum PageGlyphs {
+    /// Upright glyphs, centred on the line's central baseline at `central_x`.
+    Upright { central_x: Au },
+    /// Combined text, painted unrotated from `pen` and scaled horizontally by `scale`.
+    Combined { pen: PhysicalPoint<Au>, scale: f32 },
 }
 
 impl VerticalText {

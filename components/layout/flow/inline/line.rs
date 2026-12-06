@@ -24,7 +24,8 @@ use super::{InlineFormattingContextLayout, LineBlockSizes, line_height};
 use crate::cell::ArcRefCell;
 use crate::flow::inline::text_run::{FontAndScriptInfo, SharedTextRunData};
 use crate::fragment_tree::{
-    BaseFragment, BaseFragmentInfo, BoxFragment, Fragment, FragmentFlags, TextFragment,
+    BaseFragment, BaseFragmentInfo, BoxFragment, CombinedText, Fragment, FragmentFlags,
+    TextFragment,
 };
 use crate::geom::{
     LogicalRect, LogicalSides, LogicalVec2, PhysicalRect, PhysicalSize, ToLogical,
@@ -700,7 +701,7 @@ impl LineItemLayout<'_, '_> {
         }
 
         let mut number_of_justification_opportunities = 0;
-        let mut inline_advance = text_item
+        let mut inline_advance: Au = text_item
             .text
             .iter()
             .map(|shaped_text_slice| {
@@ -709,10 +710,27 @@ impl LineItemLayout<'_, '_> {
             })
             .sum();
 
-        if !self.justification_adjustment.is_zero() {
-            inline_advance += self
-                .justification_adjustment
-                .scale_by(number_of_justification_opportunities as f32);
+        // Kroma patch: combined text is 1em along the line, its glyphs scaled to fit if they are
+        // wider, and justification treats it as one glyph.
+        let combined = text_item.info.combined.map(|_| {
+            let em = text_item.info.font_info.font.metrics().em_size;
+            let scale = if inline_advance > em {
+                em.to_f32_px() / inline_advance.to_f32_px()
+            } else {
+                1.0
+            };
+            inline_advance = em;
+            CombinedText { scale }
+        });
+        let justification_adjustment = if combined.is_some() {
+            Au::zero()
+        } else {
+            self.justification_adjustment
+        };
+
+        if !justification_adjustment.is_zero() {
+            inline_advance +=
+                justification_adjustment.scale_by(number_of_justification_opportunities as f32);
         }
 
         // The block start of the TextRun is often zero (meaning it has the same font metrics as the
@@ -789,6 +807,7 @@ impl LineItemLayout<'_, '_> {
                 visible_advance: None,
                 is_rtl,
                 upright: text_item.info.upright,
+                combined: None,
             }));
             let rect = LogicalRect {
                 start_corner: LogicalVec2 {
@@ -813,12 +832,13 @@ impl LineItemLayout<'_, '_> {
                     font_metrics: font_metrics.clone(),
                     font_key,
                     glyphs: text_item.text,
-                    justification_adjustment: self.justification_adjustment,
+                    justification_adjustment,
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
                     visible_advance,
                     is_rtl,
                     upright: text_item.info.upright,
+                    combined,
                 })),
                 content_rect,
             ));

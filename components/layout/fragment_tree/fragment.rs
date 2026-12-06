@@ -119,6 +119,21 @@ pub(crate) struct TextFragment {
     /// Whether its glyphs are set upright in a vertical line (shaped top to bottom); otherwise a
     /// vertical line's text is turned sideways.
     pub upright: bool,
+    /// Kroma patch: for combined text (`text-combine-upright: all`), how it is set in its cell.
+    pub combined: Option<CombinedText>,
+}
+
+/// Kroma patch: combined text (`text-combine-upright: all` in a vertical line): a horizontal run
+/// set in one upright 1em cell. Its [`TextFragment`] is the cell: 1em along the vertical line and
+/// as thick as other text across it, centred on the central baseline. Its glyphs are painted
+/// unrotated, centred in the cell and scaled horizontally to fit its 1em, and its line runs
+/// rightward inside it: distances along the line are glyph advances from the composition's start,
+/// before scaling.
+#[derive(Clone, Copy, Debug, MallocSizeOf)]
+pub(crate) struct CombinedText {
+    /// The horizontal scale its glyphs are painted at: at most 1, so that their advance fits in
+    /// 1em (CSS Writing Modes 3 § 9.1.3, after the font's width variants).
+    pub scale: f32,
 }
 
 /// Kroma patch: which way a [`TextFragment`]'s line runs on the page, as its glyphs are painted.
@@ -599,9 +614,45 @@ impl TextFragment {
         edges
     }
 
-    /// Kroma patch: which way this fragment's line runs on the page.
+    /// Kroma patch: which way this fragment's line runs on the page: rightward inside the cell of
+    /// combined text.
     pub(crate) fn line_direction(&self) -> LineDirection {
+        if self.combined.is_some() {
+            return LineDirection::Rightward;
+        }
         LineDirection::of(self.style().writing_mode)
+    }
+
+    /// Kroma patch: for combined text in a fragment `width` wide (its cell's extent across the
+    /// vertical line), where its glyphs start from the fragment's left edge and their horizontal
+    /// scale: the composition is centred in the cell.
+    pub(crate) fn combined_placement(&self, width: Au) -> Option<(Au, f32)> {
+        let combined = self.combined?;
+        let advance: Au = self.glyphs.iter().map(|slice| slice.total_advance()).sum();
+        Some(((width - advance.scale_by(combined.scale)) / 2, combined.scale))
+    }
+
+    /// Kroma patch: a caret at either end of combined text is a caret of the vertical line, across
+    /// it at the cell's top or bottom edge (as the text before or after it places it), not one
+    /// inside the cell: the rect of that edge of `rect` (this fragment's rectangle, wherever it is
+    /// placed), with no height.
+    pub(crate) fn combined_text_edge(
+        &self,
+        rect: PhysicalRect<Au>,
+        character: Utf32CodeUnits,
+    ) -> Option<PhysicalRect<Au>> {
+        self.combined?;
+        let y = if character <= self.character_range_in_dom_node.start {
+            rect.min_y()
+        } else if character >= self.character_range_in_dom_node.end {
+            rect.max_y()
+        } else {
+            return None;
+        };
+        Some(Rect::new(
+            Point2D::new(rect.min_x(), y),
+            Size2D::new(rect.width(), Au::zero()),
+        ))
     }
 
     /// Kroma patch: the part of `rect` (this fragment's rectangle, wherever it is placed) from
@@ -613,6 +664,13 @@ impl TextFragment {
         end: Au,
     ) -> PhysicalRect<Au> {
         let (start, end) = (start.min(end), start.max(end));
+        if let Some((offset, scale)) = self.combined_placement(rect.width()) {
+            let (start, end) = (offset + start.scale_by(scale), offset + end.scale_by(scale));
+            return Rect::new(
+                Point2D::new(rect.min_x() + start, rect.min_y()),
+                Size2D::new(end - start, rect.height()),
+            );
+        }
         match self.line_direction() {
             LineDirection::Rightward => Rect::new(
                 Point2D::new(rect.min_x() + start, rect.min_y()),
@@ -632,6 +690,9 @@ impl TextFragment {
     /// Kroma patch: a point given from this fragment's top left corner, as (how far along its
     /// line, how far past its block-start edge), and the fragment's block extent. The block-start
     /// edge is the top in horizontal text, the right edge in `vertical-rl` and `sideways-rl`.
+    ///
+    /// For combined text, how far along its line is measured inside the cell (x from where its
+    /// glyphs start, unscaled), and across is across the vertical line, as for other vertical text.
     fn line_coordinates(&self, point_in_fragment: Point2D<Au, CSSPixel>) -> (Au, Au, Au) {
         let size = self.base.rect().size;
         let writing_mode = self.style().writing_mode;
@@ -642,6 +703,10 @@ impl TextFragment {
                 offset
             }
         };
+        if let Some((offset, scale)) = self.combined_placement(size.width) {
+            let along = (point_in_fragment.x - offset).scale_by(1.0 / scale);
+            return (along, across(size.width, point_in_fragment.x), size.width);
+        }
         match self.line_direction() {
             LineDirection::Rightward => (point_in_fragment.x, point_in_fragment.y, size.height),
             LineDirection::Downward => (

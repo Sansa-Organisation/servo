@@ -1514,6 +1514,15 @@ pub(crate) fn process_text_rects_request(
         };
         // As carets and selections are painted (right-to-left and vertical text included):
         // distances along the line.
+        // Kroma patch: a caret at either end of combined text is across the vertical line.
+        if from == to &&
+            let Some(edge) = text.combined_text_edge(*rect, from)
+        {
+            if let Some(rect) = transform_au_rectangle(edge, transform) {
+                rects.push(rect);
+            }
+            continue;
+        }
         let (start, end) = if text.is_empty_for_text_cursor {
             (Au::zero(), Au::zero())
         } else if from == to {
