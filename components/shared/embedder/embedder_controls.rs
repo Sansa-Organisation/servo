@@ -62,6 +62,9 @@ pub struct DragStartRequest {
     pub items: Vec<DragDataItem>,
     /// The operations the source allows (its `effectAllowed`).
     pub allowed_operations: DragOperations,
+    /// The operations other applications may take: a drag of selected text goes to them as a
+    /// copy, as in browsers.
+    pub allowed_operations_outside: DragOperations,
     /// What to show under the pointer.
     pub image: Option<DragImage>,
 }

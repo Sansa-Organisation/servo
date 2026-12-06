@@ -472,6 +472,12 @@ impl DragSession {
         self.request.allowed_operations
     }
 
+    /// The operations other applications may take (a drag of selected text goes to them as a
+    /// copy).
+    pub fn allowed_operations_outside(&self) -> DragOperations {
+        self.request.allowed_operations_outside
+    }
+
     /// What to show under the pointer.
     pub fn image(&self) -> Option<&DragImage> {
         self.request.image.as_ref()

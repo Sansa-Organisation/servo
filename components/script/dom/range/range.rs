@@ -392,30 +392,36 @@ impl Range {
             return text_rects(cx, &start, self.start_offset(), self.start_offset());
         }
 
-        // The start container, the nodes after it up to the end container, and that.
+        // The start container, the nodes after it up to the end container, and the end
+        // container's descendants (a range set with `selectNodeContents` starts and ends in the
+        // same element, and the nodes it selects are that element's descendants).
         let document = start.owner_doc();
-        let nodes: Vec<DomRoot<Node>> = if start == end {
-            vec![start.clone()]
-        } else {
-            let unrooted_end = end.as_unrooted(cx.no_gc());
-            iter::once(start.clone())
-                .chain(
-                    start
-                        .following_nodes_unrooted(
-                            cx.no_gc(),
-                            document.upcast::<Node>(),
-                            ShadowIncluding::No,
-                        )
-                        .take_while(|node| *node != *end)
-                        .chain(iter::once(unrooted_end))
-                        .map(|node| node.as_rooted()),
-                )
-                .collect()
-        };
+        let mut past_end = start == end;
+        let nodes: Vec<DomRoot<Node>> = iter::once(start.clone())
+            .chain(
+                start
+                    .following_nodes_unrooted(
+                        cx.no_gc(),
+                        document.upcast::<Node>(),
+                        ShadowIncluding::No,
+                    )
+                    .take_while(|node| {
+                        if past_end {
+                            return end.is_inclusive_ancestor_of(node);
+                        }
+                        past_end = *node == *end;
+                        true
+                    })
+                    .map(|node| node.as_rooted()),
+            )
+            .collect();
 
         let mut rects = Vec::new();
         for node in nodes {
             if node.is::<Text>() {
+                if node != start && node != end && !self.contains(cx.no_gc(), &node) {
+                    continue;
+                }
                 let length = node.len();
                 let from = if node == start { self.start_offset() } else { 0 };
                 let to = if node == end { self.end_offset() } else { length };

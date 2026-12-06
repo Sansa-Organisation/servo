@@ -474,9 +474,10 @@ impl DocumentEventHandler {
         drag_event: &embedder_traits::DragEvent,
         input_event: &ConstellationInputEvent,
     ) -> Option<InputEventResult> {
+        // Kroma patch: with the DOM position, where a drop into text goes.
         let hit_test_result = self
             .window
-            .hit_test_from_input_event(HitTestFlags::empty(), input_event);
+            .hit_test_from_input_event(HitTestFlags::IncludeDomPosition, input_event);
         match self.html_drag.external_drag(
             cx,
             &self.window,
@@ -504,6 +505,11 @@ impl DocumentEventHandler {
                 None
             },
         }
+    }
+
+    /// Kroma patch: a periodic step of the HTML drag `id` (every 350ms while it lasts).
+    pub(crate) fn html_drag_tick(&self, cx: &mut JSContext, id: u64) {
+        self.html_drag.tick(cx, &self.window, id);
     }
 
     /// Kroma patch: the platform drag session that carried on the page's drag `id` ended.
@@ -748,11 +754,12 @@ impl DocumentEventHandler {
         let released_disconnected = !is_compatibility_event_for_touch &&
             self.release_disconnected_pointer_capture(cx, pointer_id, "mouse", true);
 
-        let hit_test_flags = if self
-            .drag_gesture
-            .borrow()
-            .as_ref()
-            .is_some_and(DragGesture::need_dom_position_from_hit_test)
+        // Kroma patch: an HTML drag needs the DOM position too, for where a drop into text goes.
+        let hit_test_flags = if self.html_drag.is_armed() ||
+            self.drag_gesture
+                .borrow()
+                .as_ref()
+                .is_some_and(DragGesture::need_dom_position_from_hit_test)
         {
             HitTestFlags::IncludeDomPosition
         } else {
@@ -1098,7 +1105,7 @@ impl DocumentEventHandler {
                 if mouse_button_event.button == MouseButton::Primary && !self.html_drag.is_outside() {
                     match self
                         .window
-                        .hit_test_from_input_event(HitTestFlags::empty(), input_event)
+                        .hit_test_from_input_event(HitTestFlags::IncludeDomPosition, input_event)
                     {
                         Some(hit_test_result) => self.html_drag.mouse_released(
                             cx,
@@ -1113,7 +1120,7 @@ impl DocumentEventHandler {
             return;
         }
         if mouse_button_event.action == MouseButtonAction::Up {
-            self.html_drag.disarm_if_not_started();
+            self.html_drag.disarm_if_not_started(cx);
         }
 
         {
@@ -1289,8 +1296,17 @@ impl DocumentEventHandler {
                 // (`mouse_event.target` is mutated by `dispatch` above).
                 //
                 // Pressing a `draggable` element arms an HTML drag instead of starting a text
-                // selection.
-                let drag_source = (result &&
+                // selection. Kroma patch: so does a press inside a selection (a drag of the
+                // selection); the selection stays until the drag starts or the button goes up.
+                let pressed_in_selection = result &&
+                    pointer_event_result &&
+                    !is_compatibility_event_for_touch &&
+                    mouse_button_event.button == MouseButton::Primary &&
+                    click_count == 1 &&
+                    self.html_drag
+                        .arm_selection(cx, &document, &hit_test_result, input_event);
+                let drag_source = (!pressed_in_selection &&
+                    result &&
                     pointer_event_result &&
                     !is_compatibility_event_for_touch &&
                     mouse_button_event.button == MouseButton::Primary)
@@ -1298,8 +1314,9 @@ impl DocumentEventHandler {
                     .flatten();
                 if let Some(drag_source) = drag_source {
                     self.html_drag
-                        .arm(&drag_source, &hit_test_result, input_event);
-                } else if result &&
+                        .arm(cx, &drag_source, &hit_test_result, input_event);
+                } else if !pressed_in_selection &&
+                    result &&
                     pointer_event_result &&
                     let Some(node) = mouse_event
                         .upcast::<Event>()

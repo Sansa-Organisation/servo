@@ -197,6 +197,16 @@ pub(crate) trait DocumentExecCommandSupport {
         command_id: DOMString,
         value: DOMString,
     ) -> bool;
+
+    /// Kroma patch: like `exec_command_for_command_id`, with the `inputType` of its
+    /// `beforeinput` and `input` events given (for example `insertFromDrop` for a drop).
+    fn exec_command_with_input_type(
+        &self,
+        cx: &mut JSContext,
+        command_id: DOMString,
+        value: DOMString,
+        input_type: Option<DOMString>,
+    ) -> bool;
 }
 
 impl DocumentExecCommandSupport for Document {
@@ -270,6 +280,16 @@ impl DocumentExecCommandSupport for Document {
         command_id: DOMString,
         value: DOMString,
     ) -> bool {
+        self.exec_command_with_input_type(cx, command_id, value, None)
+    }
+
+    fn exec_command_with_input_type(
+        &self,
+        cx: &mut JSContext,
+        command_id: DOMString,
+        value: DOMString,
+        input_type: Option<DOMString>,
+    ) -> bool {
         let window = self.window();
         // Step 3. If command is not supported or not enabled, return false.
         let Some((command, mut selection)) = self.check_support_and_enabled(cx, &command_id) else {
@@ -300,7 +320,9 @@ impl DocumentExecCommandSupport for Document {
                 Some(window),
                 0,
                 None,
-                mapped_value_of_command(command),
+                input_type
+                    .clone()
+                    .unwrap_or_else(|| mapped_value_of_command(command)),
             );
             let event = event.upcast::<Event>();
             // Step 4.3. If the value returned by the previous step is false, return false.
@@ -351,7 +373,9 @@ impl DocumentExecCommandSupport for Document {
                 Some(window),
                 0,
                 None,
-                mapped_value_of_command(command),
+                input_type
+                    .clone()
+                    .unwrap_or_else(|| mapped_value_of_command(command)),
             );
             let event = event.upcast::<Event>();
             event.set_trusted(true);

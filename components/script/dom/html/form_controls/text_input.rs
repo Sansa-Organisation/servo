@@ -195,6 +195,10 @@ pub enum InputEventType {
     DeleteContentForward,
     HistoryUndo,
     HistoryRedo,
+    /// Kroma patch: text dropped by drag and drop.
+    InsertFromDrop,
+    /// Kroma patch: a selection moved away by drag and drop.
+    DeleteByDrag,
 }
 
 impl InputEventType {
@@ -209,6 +213,8 @@ impl InputEventType {
             Self::DeleteContentForward => "deleteContentForward",
             Self::HistoryUndo => "historyUndo",
             Self::HistoryRedo => "historyRedo",
+            Self::InsertFromDrop => "insertFromDrop",
+            Self::DeleteByDrag => "deleteByDrag",
         }
     }
 
@@ -739,6 +745,16 @@ impl<T: ClipboardProvider> TextInput<T> {
             start + Utf8CodeUnits(insertion.len() as u32),
             SelectionDirection::Forward,
         );
+    }
+
+    /// Kroma patch: the UTF-16 offset of the caret position at a hit test's point (where a drop
+    /// there inserts, or a click there puts the caret).
+    pub(crate) fn utf16_offset_for_hit_test_result(
+        &self,
+        hit_test_result: &HitTestResult,
+    ) -> Utf16CodeUnits {
+        self.rope
+            .index_to_utf16_offset(self.edit_point_for_hit_test_result(hit_test_result))
     }
 
     fn edit_point_for_hit_test_result(&self, hit_test_result: &HitTestResult) -> RopeIndex {
