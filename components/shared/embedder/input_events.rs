@@ -39,6 +39,13 @@ bitflags! {
         /// is sent while Servo is shutting down or when it is in an intermediate state.
         /// Typically these events should be considered to be consumed.
         const DispatchFailed = 1 << 2;
+        /// For an [`InputEvent::Drag`]: the page accepts the drag (`dragover`) or took the drop
+        /// (`drop`) as a copy.
+        const DragCopy = 1 << 3;
+        /// As [`Self::DragCopy`], as a link.
+        const DragLink = 1 << 4;
+        /// As [`Self::DragCopy`], as a move.
+        const DragMove = 1 << 5;
     }
 }
 
@@ -61,6 +68,8 @@ pub enum InputEvent {
     MouseMove(MouseMoveEvent),
     Touch(TouchEvent),
     Wheel(WheelEvent),
+    /// A drag from outside the `WebView` (another application, or the embedder's own UI).
+    Drag(DragEvent),
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -143,6 +152,68 @@ impl InputEvent {
             InputEvent::MouseLeftViewport(_) => None,
             InputEvent::Touch(event) => Some(event.point),
             InputEvent::Wheel(event) => Some(event.point),
+            InputEvent::Drag(event) => match event.kind {
+                DragEventKind::Leave => None,
+                DragEventKind::Over | DragEventKind::Drop => Some(event.point),
+            },
+        }
+    }
+}
+
+/// What happened to a drag from outside the `WebView`: the drag-and-drop processing model's
+/// steps for a drag whose source is not in the page.
+/// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum DragEventKind {
+    /// The drag moved over the `WebView`, or is still over it. The first one a document sees
+    /// starts the drag there (`dragenter`).
+    Over,
+    /// The drag left the `WebView` or was canceled.
+    Leave,
+    /// The drag was dropped.
+    Drop,
+}
+
+/// One item of an external drag's data.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum DragDataItem {
+    /// Text of a MIME type such as `text/plain`, `text/uri-list` or `text/html`.
+    Text { type_: String, data: String },
+    /// A file. The page gets it as a `File` when it is dropped.
+    File(std::path::PathBuf),
+}
+
+/// The operations a drag source allows (its `effectAllowed`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct DragOperations {
+    pub copy: bool,
+    pub link: bool,
+    pub move_: bool,
+}
+
+/// A drag from outside the `WebView` over it. Every event carries the drag's data, so a frame the
+/// drag moves into can start it there.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct DragEvent {
+    pub kind: DragEventKind,
+    /// Where the pointer is (ignored for [`DragEventKind::Leave`]).
+    pub point: WebViewPoint,
+    pub items: Vec<DragDataItem>,
+    pub allowed_operations: DragOperations,
+}
+
+impl DragEvent {
+    pub fn new(
+        kind: DragEventKind,
+        point: WebViewPoint,
+        items: Vec<DragDataItem>,
+        allowed_operations: DragOperations,
+    ) -> Self {
+        Self {
+            kind,
+            point,
+            items,
+            allowed_operations,
         }
     }
 }

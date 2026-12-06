@@ -9,7 +9,7 @@ use std::mem;
 use std::time::{Duration, Instant};
 
 use embedder_traits::{
-    Cursor, EmbedderMsg, ImeEvent, InputEvent, InputEventId, InputEventOutcome, InputEventResult,
+    Cursor, EmbedderControlRequest, EmbedderMsg, FilePickerRequest, ImeEvent, InputEvent, InputEventId, InputEventOutcome, InputEventResult,
     KeyboardEvent as EmbedderKeyboardEvent, MouseButton, MouseButtonAction, MouseButtonEvent,
     MouseLeftViewportEvent, MouseMoveEvent, TouchEvent as EmbedderTouchEvent, TouchEventType,
     TouchId, TouchPointerType, UntrustedNodeAddress, WheelEvent as EmbedderWheelEvent,
@@ -57,6 +57,7 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::bindings::trace::NoTrace;
 use crate::dom::document::FireMouseEventType;
+use crate::dom::document::document_embedder_controls::ControlElement;
 use crate::dom::document::editing::{
     editing_action_from_composition_event, editing_action_from_keyboard_event,
     undo_redo_from_keyboard_event,
@@ -82,8 +83,11 @@ use crate::dom::types::{
     HTMLElement, HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList, WheelEvent, Window,
 };
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
+use crate::drag::drag_data_store::RegisteredFile;
 use crate::drag::drag_gesture::DragGesture;
-use crate::drag::html_drag::{DragMove, HtmlDragState, draggable_element_for_press};
+use crate::drag::html_drag::{
+    DragMove, ExternalDragOutcome, HtmlDragState, draggable_element_for_press,
+};
 use crate::navigation::navigate;
 use crate::realms::enter_auto_realm;
 
@@ -429,6 +433,14 @@ impl DocumentEventHandler {
                     self.handle_keyboard_event(cx, keyboard_event)
                 },
                 InputEvent::Ime(ime_event) => self.handle_ime_event(cx, ime_event),
+                // Kroma patch: a drag from outside the page. A drop of files is answered once the
+                // file manager has registered them.
+                InputEvent::Drag(ref drag_event) => {
+                    match self.handle_external_drag_event(cx, drag_event, &event) {
+                        Some(result) => result,
+                        None => continue,
+                    }
+                },
                 #[cfg(feature = "gamepad")]
                 InputEvent::Gamepad(gamepad_event) => {
                     self.handle_gamepad_event(gamepad_event);
@@ -452,6 +464,69 @@ impl DocumentEventHandler {
         }
 
         self.notify_embedder_that_events_were_handled(input_event_outcomes);
+    }
+
+    /// Kroma patch: run the drag-and-drop processing model for a drag from outside the page.
+    /// Returns `None` for a drop that waits for its files.
+    fn handle_external_drag_event(
+        &self,
+        cx: &mut JSContext,
+        drag_event: &embedder_traits::DragEvent,
+        input_event: &ConstellationInputEvent,
+    ) -> Option<InputEventResult> {
+        let hit_test_result = self
+            .window
+            .hit_test_from_input_event(HitTestFlags::empty(), input_event);
+        match self.html_drag.external_drag(
+            cx,
+            &self.window,
+            drag_event,
+            input_event.event.id,
+            hit_test_result.as_ref(),
+            input_event,
+        ) {
+            ExternalDragOutcome::Done(result) => Some(result),
+            ExternalDragOutcome::WaitingForFiles(paths) => {
+                let document = self.window.Document();
+                document.embedder_controls().show_embedder_control(
+                    cx,
+                    ControlElement::DroppedFiles(Dom::from_ref(&*document)),
+                    EmbedderControlRequest::FilePicker(FilePickerRequest {
+                        origin: self.window.origin().immutable().clone(),
+                        current_paths: paths,
+                        filter_patterns: Vec::new(),
+                        allow_select_multiple: true,
+                        // Registers the paths without asking the user.
+                        accept_current_paths_for_testing: true,
+                    }),
+                    None,
+                );
+                None
+            },
+        }
+    }
+
+    /// Kroma patch: the file manager registered the files of a drop from outside the page.
+    pub(crate) fn dropped_files_registered(
+        &self,
+        cx: &mut JSContext,
+        files: Option<Vec<embedder_traits::SelectedFile>>,
+    ) {
+        let files = files
+            .unwrap_or_default()
+            .into_iter()
+            .map(|file| RegisteredFile {
+                id: file.id,
+                size: file.size,
+                modified: file.modified,
+            })
+            .collect();
+        if let Some((id, result)) = self
+            .html_drag
+            .dropped_files_registered(cx, &self.window, files)
+        {
+            self.notify_embedder_that_events_were_handled(vec![InputEventOutcome { id, result }]);
+        }
     }
 
     fn notify_embedder_that_events_were_handled(

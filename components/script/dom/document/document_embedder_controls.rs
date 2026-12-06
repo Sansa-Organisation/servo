@@ -35,7 +35,7 @@ use crate::dom::iterators::ShadowIncluding;
 use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElementTraits;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::types::{
-    Element, HTMLAnchorElement, HTMLElement, HTMLImageElement, HTMLInputElement, HTMLSelectElement,
+    Document, Element, HTMLAnchorElement, HTMLElement, HTMLImageElement, HTMLInputElement, HTMLSelectElement,
     Window,
 };
 use crate::messaging::MainThreadScriptMsg;
@@ -48,6 +48,9 @@ pub(crate) enum ControlElement {
     FileInput(Dom<HTMLInputElement>),
     Ime(Dom<HTMLElement>),
     ContextMenu(ContextMenuNodes),
+    /// Kroma patch: files dropped on the document from outside, being registered with the file
+    /// manager.
+    DroppedFiles(Dom<Document>),
 }
 
 impl ControlElement {
@@ -58,6 +61,7 @@ impl ControlElement {
             ControlElement::FileInput(element) => element.upcast::<Node>(),
             ControlElement::Ime(element) => element.upcast::<Node>(),
             ControlElement::ContextMenu(context_menu_nodes) => &context_menu_nodes.node,
+            ControlElement::DroppedFiles(document) => document.upcast::<Node>(),
         }
     }
 }
@@ -238,6 +242,14 @@ impl DocumentEmbedderControls {
                 EmbedderControlResponse::ContextMenu(action),
             ) => {
                 context_menu_nodes.handle_context_menu_action(action, cx);
+            },
+            (
+                ControlElement::DroppedFiles(document),
+                EmbedderControlResponse::FilePicker(response),
+            ) => {
+                document
+                    .event_handler()
+                    .dropped_files_registered(cx, response);
             },
             (_, _) => unreachable!(
                 "The response to a form control should always match it's originating type."

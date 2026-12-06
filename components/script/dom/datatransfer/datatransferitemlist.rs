@@ -19,7 +19,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::datatransferitem::DataTransferItem;
 use crate::dom::file::File;
 use crate::dom::window::Window;
-use crate::drag::drag_data_store::{DragDataStore, Kind, Mode};
+use crate::drag::drag_data_store::{DragDataStore, FileData, Kind, Mode};
 
 #[dom_struct]
 pub(crate) struct DataTransferItemList {
@@ -157,7 +157,11 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
             type_.make_ascii_lowercase();
             let bytes = data.file_bytes().unwrap_or_default();
             let name = data.name().clone().root();
-            data_store.add(Kind::File { bytes, name, type_ })
+            data_store.add(Kind::File {
+                data: FileData::Bytes(bytes),
+                name,
+                type_,
+            })
         };
         index.map(|id| {
             self.frozen_types.clear();

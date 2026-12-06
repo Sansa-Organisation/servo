@@ -2,7 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use indexmap::IndexMap;
 use js::context::JSContext;
@@ -23,10 +25,33 @@ pub(crate) enum Kind {
         type_: DOMString,
     },
     File {
-        bytes: Vec<u8>,
+        data: FileData,
         name: DOMString,
         type_: String,
     },
+}
+
+/// Where a file item's contents are.
+#[derive(MallocSizeOf)]
+pub(crate) enum FileData {
+    /// Bytes held by the page (`DataTransferItemList.add(file)`).
+    Bytes(Vec<u8>),
+    /// Kroma patch: a file dragged in from outside the page. The page gets it as a `File` once
+    /// the file manager has it (`registered`), which happens when it is dropped.
+    Dropped {
+        path: PathBuf,
+        registered: Option<RegisteredFile>,
+    },
+}
+
+/// A dropped file the file manager knows (from a `SelectedFile`).
+#[derive(MallocSizeOf)]
+pub(crate) struct RegisteredFile {
+    #[ignore_malloc_size_of = "Defined in uuid"]
+    pub(crate) id: uuid::Uuid,
+    pub(crate) size: u64,
+    #[ignore_malloc_size_of = "No heap data"]
+    pub(crate) modified: SystemTime,
 }
 
 impl Kind {
@@ -53,13 +78,48 @@ impl Kind {
     ) -> Option<DomRoot<File>> {
         match self {
             Kind::Text { .. } => None,
-            Kind::File { bytes, name, type_ } => Some(File::new(
+            Kind::File {
+                data: FileData::Bytes(bytes),
+                name,
+                type_,
+            } => Some(File::new(
                 cx,
                 global,
                 BlobImpl::new_from_bytes(bytes.clone(), type_.clone()),
                 name.clone(),
                 None,
             )),
+            // Kroma patch: each `File` gets its own reference to the dropped file (a slice of
+            // all of it), because each one releases its reference when it is collected.
+            Kind::File {
+                data:
+                    FileData::Dropped {
+                        path,
+                        registered: Some(registered),
+                    },
+                name,
+                type_,
+            } => {
+                let id = global.new_reference_to_file(registered.id)?;
+                Some(File::new(
+                    cx,
+                    global,
+                    BlobImpl::new_from_file(
+                        id,
+                        path.file_name().map(PathBuf::from).unwrap_or_default(),
+                        registered.size,
+                        type_.clone(),
+                    ),
+                    name.clone(),
+                    Some(registered.modified),
+                ))
+            },
+            Kind::File {
+                data: FileData::Dropped {
+                    registered: None, ..
+                },
+                ..
+            } => None,
         }
     }
 
@@ -284,6 +344,76 @@ impl DragDataStore {
     pub(crate) fn clear_list(&mut self) {
         self.item_list.clear();
         self.clear_was_called = true;
+    }
+
+    /// Kroma patch: the paths of dropped files the file manager doesn't know yet.
+    pub(crate) fn unregistered_dropped_paths(&self) -> Vec<PathBuf> {
+        self.item_list
+            .values()
+            .filter_map(|item| match item {
+                Kind::File {
+                    data:
+                        FileData::Dropped {
+                            path,
+                            registered: None,
+                        },
+                    ..
+                } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Kroma patch: the file manager registered the dropped files (in the order of
+    /// [`Self::unregistered_dropped_paths`]). If it couldn't register them all, it registered
+    /// none, and the dropped files are left out.
+    pub(crate) fn set_registered_files(&mut self, mut files: Vec<RegisteredFile>) {
+        let unregistered = self.unregistered_dropped_paths().len();
+        if files.len() != unregistered {
+            self.item_list.retain(|_, item| {
+                !matches!(
+                    item,
+                    Kind::File {
+                        data: FileData::Dropped {
+                            registered: None, ..
+                        },
+                        ..
+                    }
+                )
+            });
+            return;
+        }
+        files.reverse();
+        for item in self.item_list.values_mut() {
+            if let Kind::File {
+                data: FileData::Dropped { registered, .. },
+                ..
+            } = item
+            {
+                if registered.is_none() {
+                    *registered = files.pop();
+                }
+            }
+        }
+    }
+
+    /// Kroma patch: the file manager ids of the registered dropped files, to release when the
+    /// drag is over.
+    pub(crate) fn registered_file_ids(&self) -> Vec<uuid::Uuid> {
+        self.item_list
+            .values()
+            .filter_map(|item| match item {
+                Kind::File {
+                    data:
+                        FileData::Dropped {
+                            registered: Some(registered),
+                            ..
+                        },
+                    ..
+                } => Some(registered.id),
+                _ => None,
+            })
+            .collect()
     }
 }
 

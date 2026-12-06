@@ -7,7 +7,9 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
-use embedder_traits::{InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails};
+use embedder_traits::{
+    DragEventKind, InputEvent, InputEventAndId, MouseLeftViewportEvent, Theme, ViewportDetails,
+};
 use euclid::{Point2D, Size2D};
 use log::{debug, warn};
 use paint_api::{PaintMessage, PaintProxy};
@@ -56,6 +58,10 @@ pub(crate) struct ConstellationWebView {
     /// The [`BrowsingContextId`] of the currently hovered browsing context, to use for
     /// knowing which frame is currently receiving cursor events.
     pub hovered_browsing_context_id: Option<BrowsingContextId>,
+
+    /// Kroma patch: the browsing context that a drag from outside the webview is over, which
+    /// gets the drag's `Leave` when it moves to another frame, leaves or is dropped.
+    pub drag_hovered_browsing_context_id: Option<BrowsingContextId>,
 
     /// The last mouse move point in the coordinate space of the Pipeline that it
     /// happened int.
@@ -126,6 +132,7 @@ impl ConstellationWebView {
             browsing_context_group,
             focused_browsing_context_id,
             hovered_browsing_context_id: None,
+            drag_hovered_browsing_context_id: None,
             last_mouse_move_point: Default::default(),
             session_history: JointSessionHistory::new(),
             session_history_traversal_request_queue: Default::default(),
@@ -197,6 +204,9 @@ impl ConstellationWebView {
         let browsing_context_id = if matches!(event.event.event, InputEvent::MouseLeftViewport(_)) {
             self.hovered_browsing_context_id
                 .unwrap_or(self.focused_browsing_context_id)
+        } else if matches!(event.event.event, InputEvent::Drag(_)) {
+            // Kroma patch: a drag's `Leave` goes to the frame the drag was over.
+            self.drag_hovered_browsing_context_id?
         } else {
             self.focused_browsing_context_id
         };
@@ -259,6 +269,41 @@ impl ConstellationWebView {
         if let InputEvent::MouseLeftViewport(_) = &event.event.event {
             update_hovered_browsing_context(None, false);
             return true;
+        }
+
+        // Kroma patch: when a drag from outside the webview moves into another frame, the frame
+        // it was over gets a `Leave` (`dragleave`). After a drop or a leave, no frame has it.
+        if let InputEvent::Drag(drag_event) = &event.event.event {
+            let newly_hovered = match drag_event.kind {
+                DragEventKind::Over => Some(pipeline.browsing_context_id),
+                DragEventKind::Leave | DragEventKind::Drop => None,
+            };
+            let old_hovered = std::mem::replace(
+                &mut self.drag_hovered_browsing_context_id,
+                newly_hovered,
+            );
+            if let Some(old_hovered) = old_hovered.filter(|old| *old != pipeline.browsing_context_id)
+            {
+                if let Some(old_pipeline) = browsing_contexts
+                    .get(&old_hovered)
+                    .and_then(|browsing_context| pipelines.get(&browsing_context.pipeline_id))
+                {
+                    // A new event id: the embedder gets the outcome of the event it sent
+                    // from the frame the drag is now over.
+                    let mut leave = drag_event.clone();
+                    leave.kind = DragEventKind::Leave;
+                    let mut leave_event = event.clone();
+                    leave_event.hit_test_result = None;
+                    leave_event.event = InputEventAndId::from(InputEvent::Drag(leave));
+                    let _ = old_pipeline
+                        .event_loop
+                        .send(ScriptThreadMessage::SendInputEvent(
+                            self.webview_id,
+                            old_pipeline.id,
+                            leave_event,
+                        ));
+                }
+            }
         }
 
         if let InputEvent::MouseMove(_) = &event.event.event {

@@ -1545,7 +1545,22 @@ impl GlobalScope {
             });
     }
 
-    fn decrement_file_ref(&self, id: Uuid) {
+    /// Kroma patch: a new file manager reference to all of the file `parent_id` (as `Blob.slice`
+    /// makes), for one more `File` of a dropped file. Each `File` releases its own reference.
+    pub(crate) fn new_reference_to_file(&self, parent_id: Uuid) -> Option<Uuid> {
+        let origin = self.origin().immutable().clone();
+        let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone())?;
+        let msg = FileManagerThreadMsg::AddSlicedURLEntry(
+            parent_id,
+            RelativePos::full_range(),
+            tx,
+            origin,
+        );
+        self.send_to_file_manager(msg);
+        rx.recv().ok()?.ok()
+    }
+
+    pub(crate) fn decrement_file_ref(&self, id: Uuid) {
         let origin = self.origin().immutable().clone();
 
         let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
