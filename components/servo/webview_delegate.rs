@@ -8,7 +8,8 @@ use std::rc::Rc;
 use embedder_traits::{
     AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
-    ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlResponse, FilePickerRequest,
+    ContextMenuItem, Cursor, DragDataItem, DragImage, DragOperations, DragStartRequest, DropOperation,
+    EmbedderControlId, EmbedderControlResponse, FilePickerRequest,
     FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
     NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
     SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
@@ -356,6 +357,9 @@ pub enum EmbedderControl {
     /// The menu that is actually shown the user may be customized, but custom menu entries
     /// must be handled by the embedder.
     ContextMenu(ContextMenu),
+    /// Kroma patch: a drag that started in the page, which the embedder can carry on as a platform
+    /// drag session once the pointer leaves the `WebView`.
+    Drag(DragSession),
 }
 
 impl EmbedderControl {
@@ -368,6 +372,7 @@ impl EmbedderControl {
             EmbedderControl::InputMethod(input_method) => input_method.id,
             EmbedderControl::SimpleDialog(simple_dialog) => simple_dialog.id(),
             EmbedderControl::ContextMenu(context_menu) => context_menu.id,
+            EmbedderControl::Drag(drag) => drag.id,
         }
     }
 }
@@ -434,6 +439,68 @@ impl Drop for ContextMenu {
                 .send(EmbedderToConstellationMessage::EmbedderControlResponse(
                     self.id,
                     EmbedderControlResponse::ContextMenu(None),
+                ));
+        }
+    }
+}
+
+/// Kroma patch: a drag that started in the page ([`EmbedderControl::Drag`]). While the pointer is
+/// over the `WebView`, the page runs the drag itself. If the pointer leaves it, the embedder can
+/// start a platform drag session with these items and image. When that session ends, call
+/// [`DragSession::end`] with the operation the drop target took. A drag that ends inside the page
+/// is hidden instead ([`WebViewDelegate::hide_embedder_control`]).
+pub struct DragSession {
+    pub(crate) id: EmbedderControlId,
+    pub(crate) request: DragStartRequest,
+    pub(crate) constellation_proxy: ConstellationProxy,
+    pub(crate) response_sent: bool,
+}
+
+impl DragSession {
+    /// Return the [`EmbedderControlId`] associated with this drag.
+    pub fn id(&self) -> EmbedderControlId {
+        self.id
+    }
+
+    /// The drag's text items (MIME type and data), in order.
+    pub fn items(&self) -> &[DragDataItem] {
+        &self.request.items
+    }
+
+    /// The operations the source allows.
+    pub fn allowed_operations(&self) -> DragOperations {
+        self.request.allowed_operations
+    }
+
+    /// What to show under the pointer.
+    pub fn image(&self) -> Option<&DragImage> {
+        self.request.image.as_ref()
+    }
+
+    /// The platform drag session ended: the drop target took `operation` (none when nothing took
+    /// the drop or it was canceled).
+    pub fn end(mut self, operation: DropOperation) {
+        self.constellation_proxy
+            .send(EmbedderToConstellationMessage::EmbedderControlResponse(
+                self.id,
+                EmbedderControlResponse::Drag(operation),
+            ));
+        self.response_sent = true;
+    }
+
+    /// Forget the drag without answering (it ended inside the page).
+    pub fn forget(mut self) {
+        self.response_sent = true;
+    }
+}
+
+impl Drop for DragSession {
+    fn drop(&mut self) {
+        if !self.response_sent {
+            self.constellation_proxy
+                .send(EmbedderToConstellationMessage::EmbedderControlResponse(
+                    self.id,
+                    EmbedderControlResponse::Drag(DropOperation::None),
                 ));
         }
     }

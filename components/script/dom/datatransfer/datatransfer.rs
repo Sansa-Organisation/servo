@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
@@ -17,7 +17,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use crate::dom::bindings::codegen::Bindings::DataTransferBinding::DataTransferMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::datatransferitemlist::DataTransferItemList;
 use crate::dom::element::Element;
@@ -48,6 +48,10 @@ pub(crate) struct DataTransfer {
     #[conditional_malloc_size_of]
     #[no_trace]
     data_store: Rc<RefCell<Option<DragDataStore>>>,
+    /// Kroma patch: an element that isn't an image, given to `setDragImage` during `dragstart`:
+    /// the drag image is its rendering, with the pointer at `drag_image_offset`.
+    drag_image_element: MutNullableDom<Element>,
+    drag_image_offset: Cell<(i32, i32)>,
 }
 
 impl DataTransfer {
@@ -61,7 +65,15 @@ impl DataTransfer {
             effect_allowed: DomRefCell::new(DOMString::from_static("none").traced()),
             items: Dom::from_ref(item_list),
             data_store,
+            drag_image_element: Default::default(),
+            drag_image_offset: Cell::new((0, 0)),
         }
+    }
+
+    /// Kroma patch: the element (not an image) `setDragImage` was given, with the pointer offset.
+    pub(crate) fn drag_image_element(&self) -> Option<(DomRoot<Element>, i32, i32)> {
+        let (x, y) = self.drag_image_offset.get();
+        self.drag_image_element.get().map(|element| (element, x, y))
     }
 
     pub(crate) fn new_with_proto(
@@ -164,12 +176,21 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
             return;
         }
 
-        // Step 3
-        if let Some(image) = image.downcast::<HTMLImageElement>() {
-            match image.image_data().as_ref().and_then(Image::as_raster_image) {
-                Some(image) => data_store.set_bitmap(Some(image), x, y),
-                None => warn!("Vector images are not yet supported in setDragImage"),
-            }
+        // Step 3. An img element's image, or (Kroma patch) the rendering of any other element
+        // (or an image that isn't a loaded raster image), measured when the drag starts.
+        let raster = image
+            .downcast::<HTMLImageElement>()
+            .and_then(|image| image.image_data().as_ref().and_then(Image::as_raster_image));
+        match raster {
+            Some(raster) => {
+                data_store.set_bitmap(Some(raster), x, y);
+                self.drag_image_element.set(None);
+            },
+            None => {
+                data_store.set_bitmap(None, x, y);
+                self.drag_image_element.set(Some(image));
+                self.drag_image_offset.set((x, y));
+            },
         }
     }
 

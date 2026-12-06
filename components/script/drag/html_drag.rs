@@ -16,26 +16,37 @@
 //! `dragover` as it moves, `drop` when it is dropped. Dropped files are registered with the file
 //! manager first, so the page gets real `File`s.
 //!
-//! Not covered: dragging to other applications, drag images, dragging selections, links and
-//! images by default, and the text-field default action of `drop`.
+//! Kroma patch: a drag that starts in the page is also offered to the embedder (a `Drag` embedder
+//! control, with the drag's text items and its image). If the pointer leaves the `WebView`, the
+//! embedder carries it on as a platform drag session, so it can be dropped in other applications;
+//! while it is back over the page, the session's embedder drag events drive it, and `dragend`
+//! fires when the session ends, with the operation the drop target took.
+//!
+//! Not covered: dragging selections, links and images by default, and the text-field default
+//! action of `drop`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use embedder_traits::{
-    DragDataItem, DragEvent as EmbedderDragEvent, DragEventKind, DragOperations, InputEventId,
+    DragDataItem, DragEvent as EmbedderDragEvent, DragEventKind, DragImage, DragOperations,
+    DragStartRequest, DropOperation, EmbedderControlId, EmbedderControlRequest, InputEventId,
     InputEventResult,
 };
-use euclid::Point2D;
+use euclid::{Point2D, Rect, Size2D, Vector2D};
 use html5ever::local_name;
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
 use script_traits::ConstellationInputEvent;
 use style::Atom;
+use pixels::{PixelFormat, RasterImage};
 use style_traits::CSSPixel;
+use webrender_api::units::{DevicePixel, DevicePoint, DeviceRect};
 
 use crate::dom::bindings::codegen::Bindings::DataTransferBinding::DataTransferMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+use crate::dom::document::document_embedder_controls::ControlElement;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::datatransfer::DataTransfer;
 use crate::dom::dragevent::{DragEvent, DragPosition};
@@ -46,7 +57,7 @@ use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::Node;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
 use crate::drag::drag_data_store::{DragDataStore, FileData, Kind, Mode, RegisteredFile};
 
@@ -80,6 +91,21 @@ pub(crate) struct HtmlDrag {
     /// files; the embedder hears how it went when it fires.
     #[no_trace]
     pending_drop: Option<InputEventId>,
+    /// Kroma patch: from this frame's viewport to the `WebView`, in device pixels (measured at
+    /// the press), to place the drag image.
+    #[no_trace]
+    frame_offset: Vector2D<f32, DevicePixel>,
+    /// Kroma patch: the embedder control that lets the embedder carry the drag on as a platform
+    /// drag session, while that may still start or is running.
+    #[no_trace]
+    #[ignore_malloc_size_of = "No heap data"]
+    platform: Option<EmbedderControlId>,
+    /// Kroma patch: the operation of a drop on the page during the platform session, for
+    /// `dragend` when the session ends.
+    dropped: Option<&'static str>,
+    /// Kroma patch: the pointer left the `WebView` and the platform session carries the drag on:
+    /// the button's release comes from the session, not the mouse.
+    outside: bool,
 }
 
 /// Kroma patch: what an embedder drag event did.
@@ -144,6 +170,52 @@ fn store_for(event: &EmbedderDragEvent) -> DragDataStore {
     }
     store.set_allowed_effects_state(effect_allowed_for(event.allowed_operations).to_owned());
     store
+}
+
+/// Kroma patch: the operations an `effectAllowed` allows.
+fn operations_for(effect_allowed: &str) -> DragOperations {
+    let allows = |operation| allowed_operation(effect_allowed, operation) != "none";
+    DragOperations {
+        copy: allows("copy"),
+        link: allows("link"),
+        move_: allows("move"),
+    }
+}
+
+/// Kroma patch: a drop operation as a `dropEffect`.
+fn drop_effect_of(operation: DropOperation) -> &'static str {
+    match operation {
+        DropOperation::Copy => "copy",
+        DropOperation::Link => "link",
+        DropOperation::Move => "move",
+        DropOperation::None => "none",
+    }
+}
+
+/// Kroma patch: an image's first frame as RGBA pixels that aren't premultiplied.
+fn rgba_pixels(image: &RasterImage) -> Option<(u32, u32, Vec<u8>)> {
+    let swap = match image.format {
+        PixelFormat::BGRA8 => true,
+        PixelFormat::RGBA8 => false,
+        _ => return None,
+    };
+    let frame = image.first_frame();
+    let mut rgba = frame.bytes.to_vec();
+    if rgba.len() != frame.width as usize * frame.height as usize * 4 {
+        return None;
+    }
+    for pixel in rgba.chunks_exact_mut(4) {
+        if swap {
+            pixel.swap(0, 2);
+        }
+        let alpha = u32::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    Some((frame.width, frame.height, rgba))
 }
 
 /// What a mouse move did to the drag.
@@ -246,6 +318,13 @@ impl HtmlDragState {
         hit_test_result: &HitTestResult,
         input_event: &ConstellationInputEvent,
     ) {
+        let scale = source.owner_window().device_pixel_ratio();
+        let frame_offset = input_event
+            .event
+            .event
+            .point()
+            .map(|point| point.as_device_point(scale) - hit_test_result.point_in_frame * scale)
+            .unwrap_or_default();
         *self.0.borrow_mut() = Some(HtmlDrag {
             source: Some(Dom::from_ref(source)),
             start: hit_test_result.point_in_frame,
@@ -255,6 +334,10 @@ impl HtmlDragState {
             operation: "none",
             position: position_from(hit_test_result, input_event),
             pending_drop: None,
+            frame_offset,
+            platform: None,
+            dropped: None,
+            outside: false,
         });
     }
 
@@ -264,6 +347,12 @@ impl HtmlDragState {
 
     pub(crate) fn is_dragging(&self) -> bool {
         self.0.borrow().as_ref().is_some_and(|drag| drag.started)
+    }
+
+    /// Kroma patch: whether a platform drag session carries the drag on (the pointer left the
+    /// `WebView`), so the mouse's buttons don't end it.
+    pub(crate) fn is_outside(&self) -> bool {
+        self.0.borrow().as_ref().is_some_and(|drag| drag.outside)
     }
 
     /// Forget a drag that never started (the button went up first).
@@ -450,6 +539,7 @@ impl HtmlDragState {
                     store.set_allowed_effects_state(effect_allowed);
                 }
             }
+            self.offer_platform_drag(cx, window, &source, &data_transfer);
             // The caller ends the pointer stream, then calls `update` for this move.
             return DragMove::Started(source);
         }
@@ -548,6 +638,10 @@ impl HtmlDragState {
         if !self.is_dragging() || self.is_external() {
             return;
         }
+        // Kroma patch: the embedder starts a platform drag session as the pointer leaves.
+        if let Some(drag) = self.0.borrow_mut().as_mut() {
+            drag.outside = drag.platform.is_some();
+        }
         if let Some(previous) = self.current_target() {
             self.set_current_target(None);
             self.fire_dnd_event(cx, window, "dragleave", previous.upcast(), None, "none");
@@ -614,9 +708,19 @@ impl HtmlDragState {
         hit_test_result: Option<&HitTestResult>,
         input_event: &ConstellationInputEvent,
     ) -> ExternalDragOutcome {
-        // A drag of the page's own elements is in progress: it isn't this one.
+        // A drag of the page's own elements is in progress: a platform drag session carries it
+        // on and it is back over the page (or it isn't this one, if it hasn't started).
         if self.is_armed() && !self.is_external() {
-            return ExternalDragOutcome::Done(InputEventResult::empty());
+            if !self.is_dragging() {
+                return ExternalDragOutcome::Done(InputEventResult::empty());
+            }
+            return ExternalDragOutcome::Done(self.platform_drag_over(
+                cx,
+                window,
+                event,
+                hit_test_result,
+                input_event,
+            ));
         }
 
         let Some(hit_test_result) = hit_test_result.filter(|_| event.kind != DragEventKind::Leave)
@@ -639,6 +743,10 @@ impl HtmlDragState {
                 operation: "none",
                 position: position_from(hit_test_result, input_event),
                 pending_drop: None,
+                frame_offset: Vector2D::zero(),
+                platform: None,
+                dropped: None,
+                outside: false,
             });
         }
         // A drop already waits for its files.
@@ -748,8 +856,181 @@ impl HtmlDragState {
         operation_result(final_operation)
     }
 
+    /// Kroma patch: offer the drag that just started to the embedder, which can carry it on as a
+    /// platform drag session if the pointer leaves the `WebView`: its text items, the operations
+    /// its source allows, and its image (the image or element given to `setDragImage`, else the
+    /// source element's rendering, held where it was pressed).
+    fn offer_platform_drag(
+        &self,
+        cx: &mut JSContext,
+        window: &Window,
+        source: &Element,
+        data_transfer: &DataTransfer,
+    ) {
+        let (items, effect_allowed, bitmap, start, frame_offset) = {
+            let drag = self.0.borrow();
+            let Some(drag) = drag.as_ref() else {
+                return;
+            };
+            let Some(store) = drag.store.as_ref() else {
+                return;
+            };
+            (
+                store.text_items(),
+                store.allowed_effects_state().to_owned(),
+                store.drag_bitmap(),
+                drag.start,
+                drag.frame_offset,
+            )
+        };
+        let scale = window.device_pixel_ratio();
+        // An element's border box in the `WebView`, in device pixels.
+        let area = |cx: &mut JSContext, element: &Element| -> Option<DeviceRect> {
+            let rect = element.upcast::<Node>().border_box(cx)?;
+            let rect = Rect::<f32, CSSPixel>::new(
+                Point2D::new(rect.origin.x.to_f32_px(), rect.origin.y.to_f32_px()),
+                Size2D::new(rect.size.width.to_f32_px(), rect.size.height.to_f32_px()),
+            );
+            if rect.is_empty() {
+                return None;
+            }
+            Some((rect * scale).translate(frame_offset).to_box2d())
+        };
+        let image = if let Some((raster, x, y)) = bitmap {
+            rgba_pixels(&raster).map(|(width, height, rgba)| DragImage::Pixels {
+                width,
+                height,
+                rgba,
+                hotspot: Point2D::new(x as f32, y as f32),
+            })
+        } else if let Some((element, x, y)) = data_transfer.drag_image_element() {
+            area(cx, &element).map(|rect| DragImage::Area {
+                rect,
+                hotspot: Point2D::<f32, CSSPixel>::new(x as f32, y as f32) * scale,
+            })
+        } else {
+            area(cx, source).map(|rect| {
+                let press: DevicePoint = start * scale + frame_offset;
+                DragImage::Area {
+                    rect,
+                    hotspot: (press - rect.min).to_point(),
+                }
+            })
+        };
+        let request = DragStartRequest {
+            items: items
+                .into_iter()
+                .map(|(type_, data)| DragDataItem::Text { type_, data })
+                .collect(),
+            allowed_operations: operations_for(&effect_allowed),
+            image,
+        };
+        let id = window.Document().embedder_controls().show_embedder_control(
+            cx,
+            ControlElement::Drag(Dom::from_ref(source)),
+            EmbedderControlRequest::Drag(request),
+            Some(DevicePoint::zero()),
+        );
+        if let Some(drag) = self.0.borrow_mut().as_mut() {
+            drag.platform = Some(id);
+        }
+    }
+
+    /// Kroma patch: the page's own drag, carried on by a platform drag session, moved over the
+    /// page (`Over`), left it (`Leave`) or was dropped on it (`Drop`). Like a pointer move or a
+    /// release, except that `dragend` waits for the session to end. Returns the operation.
+    fn platform_drag_over(
+        &self,
+        cx: &mut JSContext,
+        window: &Window,
+        event: &EmbedderDragEvent,
+        hit_test_result: Option<&HitTestResult>,
+        input_event: &ConstellationInputEvent,
+    ) -> InputEventResult {
+        let Some(hit_test_result) = hit_test_result.filter(|_| event.kind != DragEventKind::Leave)
+        else {
+            if let Some(current) = self.current_target() {
+                self.set_current_target(None);
+                self.fire_dnd_event(cx, window, "dragleave", current.upcast(), None, "none");
+            }
+            self.set_operation("none");
+            return InputEventResult::empty();
+        };
+        if let Some(drag) = self.0.borrow_mut().as_mut() {
+            drag.position = position_from(hit_test_result, input_event);
+        }
+        if event.kind == DragEventKind::Over {
+            self.update(cx, window, hit_test_result);
+            return operation_result(self.operation());
+        }
+        // A drop: catch up if the pointer moved to another element since the last dragover.
+        if element_at(hit_test_result).as_deref() != self.current_target().as_deref() {
+            self.update(cx, window, hit_test_result);
+        }
+        if !self.is_dragging() {
+            return InputEventResult::empty();
+        }
+        let mut final_operation = "none";
+        if let Some(current) = self.current_target() {
+            let operation = self.operation();
+            if operation == "none" {
+                self.fire_dnd_event(cx, window, "dragleave", current.upcast(), None, "none");
+            } else {
+                let effect_allowed = self.allowed_effects();
+                let (not_canceled, data_transfer) =
+                    self.fire_dnd_event(cx, window, "drop", current.upcast(), None, operation);
+                if !not_canceled {
+                    final_operation =
+                        allowed_operation(&effect_allowed, &data_transfer.DropEffect().to_string());
+                }
+            }
+        }
+        self.set_current_target(None);
+        if let Some(drag) = self.0.borrow_mut().as_mut() {
+            drag.dropped = Some(final_operation);
+        }
+        operation_result(final_operation)
+    }
+
+    /// Kroma patch: the platform drag session `id` ended, and the drop target took `operation`
+    /// (a drop on the page already decided it). Fires dragend.
+    pub(crate) fn platform_drag_ended(
+        &self,
+        cx: &mut JSContext,
+        window: &Window,
+        id: EmbedderControlId,
+        operation: DropOperation,
+    ) {
+        let dropped = {
+            let mut drag = self.0.borrow_mut();
+            let Some(drag) = drag.as_mut().filter(|drag| drag.platform == Some(id)) else {
+                return;
+            };
+            drag.platform = None;
+            drag.dropped
+        };
+        if let Some(current) = self.current_target() {
+            self.set_current_target(None);
+            self.fire_dnd_event(cx, window, "dragleave", current.upcast(), None, "none");
+        }
+        let operation = dropped.unwrap_or_else(|| drop_effect_of(operation));
+        self.finish(cx, window, operation);
+    }
+
     /// Fire dragend at the source node and forget the drag.
     fn finish(&self, cx: &mut JSContext, window: &Window, operation: &'static str) {
+        // Kroma patch: the drag ended in the page; the embedder won't carry it on.
+        let platform = self
+            .0
+            .borrow_mut()
+            .as_mut()
+            .and_then(|drag| drag.platform.take());
+        if let Some(id) = platform {
+            window
+                .Document()
+                .embedder_controls()
+                .hide_embedder_control_with_id(id);
+        }
         if let Some(source) = self.source() {
             self.set_operation(operation);
             self.fire_dnd_event(cx, window, "dragend", source.upcast(), None, operation);

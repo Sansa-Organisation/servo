@@ -141,6 +141,7 @@ struct Bitmap {
     y: i32,
 }
 
+
 /// Control the behaviour of the drag data store
 #[derive(Clone, Copy, Eq, MallocSizeOf, PartialEq)]
 pub(crate) enum Mode {
@@ -202,6 +203,24 @@ impl DragDataStore {
 
     pub(crate) fn set_bitmap(&mut self, image: Option<Arc<RasterImage>>, x: i32, y: i32) {
         self.bitmap = Some(Bitmap { image, x, y });
+    }
+
+    /// Kroma patch: the image `setDragImage` was given, with the pointer at (x, y) CSS pixels from
+    /// its top left.
+    pub(crate) fn drag_bitmap(&self) -> Option<(Arc<RasterImage>, i32, i32)> {
+        let bitmap = self.bitmap.as_ref()?;
+        Some((bitmap.image.clone()?, bitmap.x, bitmap.y))
+    }
+
+    /// Kroma patch: the text items (type and data), in order.
+    pub(crate) fn text_items(&self) -> Vec<(String, String)> {
+        self.item_list
+            .values()
+            .filter_map(|item| match item {
+                Kind::Text { type_, data } => Some((type_.to_string(), data.to_string())),
+                Kind::File { .. } => None,
+            })
+            .collect()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-datatransfer-types>

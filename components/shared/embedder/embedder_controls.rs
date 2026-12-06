@@ -16,7 +16,11 @@ use servo_url::ImmutableOrigin;
 use url::Url;
 use uuid::Uuid;
 
-use crate::{InputMethodType, RgbColor};
+use euclid::Point2D;
+use style_traits::CSSPixel;
+use webrender_api::units::{DevicePoint, DeviceRect};
+
+use crate::{DragDataItem, DragOperations, InputMethodType, RgbColor};
 
 /// The id of a user interface control that the engine requests that the
 /// embedder show.
@@ -44,6 +48,39 @@ pub enum EmbedderControlRequest {
     InputMethod(InputMethodRequest),
     /// Indicates that the the user has triggered the display of a context menu.
     ContextMenu(ContextMenuRequest),
+    /// Kroma patch: a drag started in the page (its `dragstart` wasn't canceled). The embedder can
+    /// carry it on as a platform drag session once the pointer leaves the `WebView`, so it can be
+    /// dropped in other applications; it answers with [`EmbedderControlResponse::Drag`] when that
+    /// session ends. A drag that ends inside the page hides the control instead.
+    Drag(DragStartRequest),
+}
+
+/// Kroma patch: what a drag that may leave the page carries.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DragStartRequest {
+    /// The drag data store's text items, in order (files aren't dragged out).
+    pub items: Vec<DragDataItem>,
+    /// The operations the source allows (its `effectAllowed`).
+    pub allowed_operations: DragOperations,
+    /// What to show under the pointer.
+    pub image: Option<DragImage>,
+}
+
+/// Kroma patch: the image shown under the pointer during a drag.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum DragImage {
+    /// The page's rendering of an area of the `WebView` (its source element, or the element given
+    /// to `setDragImage`), in device pixels, with the pointer at `hotspot` (device pixels from the
+    /// area's top left).
+    Area { rect: DeviceRect, hotspot: DevicePoint },
+    /// An image given to `setDragImage`: RGBA pixels (not premultiplied), shown at their size in
+    /// CSS pixels, with the pointer at `hotspot` (CSS pixels from the image's top left).
+    Pixels {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        hotspot: Point2D<f32, CSSPixel>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -175,6 +212,19 @@ pub enum EmbedderControlResponse {
     ColorPicker(Option<RgbColor>),
     FilePicker(Option<Vec<SelectedFile>>),
     ContextMenu(Option<ContextMenuAction>),
+    /// Kroma patch: the platform drag session of a [`EmbedderControlRequest::Drag`] ended, with
+    /// the operation the drop target took.
+    Drag(DropOperation),
+}
+
+/// Kroma patch: the operation a drop target took (none when nothing took the drop, or the drag
+/// was canceled).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub enum DropOperation {
+    None,
+    Copy,
+    Link,
+    Move,
 }
 
 /// Response to file selection request

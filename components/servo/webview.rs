@@ -44,7 +44,7 @@ use crate::responders::AutomaticResponder;
 use crate::servo::PendingHandledInputEvent;
 use crate::webview_delegate::{CreateNewWebViewRequest, DefaultWebViewDelegate, WebViewDelegate};
 use crate::{
-    ColorPicker, ContextMenu, EmbedderControl, InputMethodControl, SelectElement, Servo,
+    ColorPicker, ContextMenu, DragSession, EmbedderControl, InputMethodControl, SelectElement, Servo,
     UserContentManager, WebRenderDebugOption,
 };
 
@@ -862,6 +862,12 @@ impl WebView {
                     response_sent: false,
                 })
             },
+            EmbedderControlRequest::Drag(request) => EmbedderControl::Drag(DragSession {
+                id: control_id,
+                request,
+                constellation_proxy,
+                response_sent: false,
+            }),
             EmbedderControlRequest::FilePicker { .. } => {
                 unreachable!("This message should be routed through the FileManagerThread")
             },

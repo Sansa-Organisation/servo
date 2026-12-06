@@ -51,6 +51,9 @@ pub(crate) enum ControlElement {
     /// Kroma patch: files dropped on the document from outside, being registered with the file
     /// manager.
     DroppedFiles(Dom<Document>),
+    /// Kroma patch: a drag started at this element, which the embedder may carry on as a platform
+    /// drag session.
+    Drag(Dom<Element>),
 }
 
 impl ControlElement {
@@ -62,6 +65,7 @@ impl ControlElement {
             ControlElement::Ime(element) => element.upcast::<Node>(),
             ControlElement::ContextMenu(context_menu_nodes) => &context_menu_nodes.node,
             ControlElement::DroppedFiles(document) => document.upcast::<Node>(),
+            ControlElement::Drag(element) => element.upcast::<Node>(),
         }
     }
 }
@@ -148,7 +152,8 @@ impl DocumentEmbedderControls {
             EmbedderControlRequest::SelectElement(..) |
             EmbedderControlRequest::ColorPicker(..) |
             EmbedderControlRequest::InputMethod(..) |
-            EmbedderControlRequest::ContextMenu(..) => self
+            EmbedderControlRequest::ContextMenu(..) |
+            EmbedderControlRequest::Drag(..) => self
                 .window
                 .send_to_embedder(EmbedderMsg::ShowEmbedderControl(id, rect, request)),
             EmbedderControlRequest::FilePicker(file_picker_request) => {
@@ -196,6 +201,19 @@ impl DocumentEmbedderControls {
                     .send_to_embedder(EmbedderMsg::HideEmbedderControl(id));
                 false
             });
+    }
+
+    /// Kroma patch: hide the control `id` if it is still shown.
+    pub(crate) fn hide_embedder_control_with_id(&self, id: EmbedderControlId) {
+        if self
+            .visible_elements
+            .borrow_mut()
+            .remove(&id.index.into())
+            .is_some()
+        {
+            self.window
+                .send_to_embedder(EmbedderMsg::HideEmbedderControl(id));
+        }
     }
 
     pub(crate) fn handle_embedder_control_response(
@@ -250,6 +268,13 @@ impl DocumentEmbedderControls {
                 document
                     .event_handler()
                     .dropped_files_registered(cx, response);
+            },
+            (ControlElement::Drag(_), EmbedderControlResponse::Drag(operation)) => {
+                element
+                    .node()
+                    .owner_doc()
+                    .event_handler()
+                    .platform_drag_ended(cx, id, operation);
             },
             (_, _) => unreachable!(
                 "The response to a form control should always match it's originating type."

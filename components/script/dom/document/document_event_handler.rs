@@ -506,6 +506,17 @@ impl DocumentEventHandler {
         }
     }
 
+    /// Kroma patch: the platform drag session that carried on the page's drag `id` ended.
+    pub(crate) fn platform_drag_ended(
+        &self,
+        cx: &mut JSContext,
+        id: embedder_traits::EmbedderControlId,
+        operation: embedder_traits::DropOperation,
+    ) {
+        self.html_drag
+            .platform_drag_ended(cx, &self.window, id, operation);
+    }
+
     /// Kroma patch: the file manager registered the files of a drop from outside the page.
     pub(crate) fn dropped_files_registered(
         &self,
@@ -1083,7 +1094,8 @@ impl DocumentEventHandler {
                 self.button_click_state
                     .safe_borrow_mut(cx.no_gc())
                     .take_last_mouse_button_down_point(mouse_button_event.button);
-                if mouse_button_event.button == MouseButton::Primary {
+                // Kroma patch: a platform drag session carries the drag on; it ends the drag.
+                if mouse_button_event.button == MouseButton::Primary && !self.html_drag.is_outside() {
                     match self
                         .window
                         .hit_test_from_input_event(HitTestFlags::empty(), input_event)
