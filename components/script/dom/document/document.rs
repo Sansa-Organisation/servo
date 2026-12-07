@@ -629,6 +629,10 @@ pub(crate) struct Document {
     /// <https://fullscreen.spec.whatwg.org/#top-layer>: open popovers and modal dialogs, in the
     /// order they were added (the last one paints on top). Layout reads it.
     top_layer: DomRefCell<Vec<Dom<Element>>>,
+    /// Kroma patch: <https://drafts.csswg.org/css-position-4/#pending-top-layer-removals>, the
+    /// elements of `top_layer` that are leaving it but stay while an `overlay` transition keeps
+    /// them rendered there (a popover or dialog's exit transition).
+    pending_top_layer_removals: DomRefCell<Vec<Dom<Element>>>,
     /// Whether or not animated images need to have their contents updated.
     has_pending_animated_image_update: Cell<bool>,
     /// <https://w3c.github.io/slection-api/#dfn-selection>
@@ -3453,6 +3457,7 @@ impl Document {
 
         let (reflow_phases, statistics) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
         let phases = phases.union(reflow_phases);
+        self.process_top_layer_removals(cx.no_gc());
 
         self.window().paint_api().update_epoch(
             self.webview_id(),
@@ -4369,6 +4374,7 @@ impl Document {
             showing_auto_popovers: Default::default(),
             popover_pointerdown_target: Default::default(),
             top_layer: Default::default(),
+            pending_top_layer_removals: Default::default(),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
             timeline: Dom::from_ref(timeline),
@@ -4893,19 +4899,70 @@ impl Document {
 
     /// <https://fullscreen.spec.whatwg.org/#top-layer-add>: adding an element already in the
     /// top layer moves it to the top.
+    /// An element still leaving the top layer is moved to the top and stays.
     pub(crate) fn add_to_top_layer(&self, no_gc: &NoGC, element: &Element) {
+        self.pending_top_layer_removals
+            .safe_borrow_mut(no_gc)
+            .retain(|e| &**e != element);
         let mut list = self.top_layer.safe_borrow_mut(no_gc);
         list.retain(|e| &**e != element);
         list.push(Dom::from_ref(element));
     }
 
+    /// Kroma patch:
+    /// <https://drafts.csswg.org/css-position-4/#request-an-element-to-be-removed-from-the-top-layer>.
+    /// The element leaves the top layer once its `overlay` is `none`: at the next rendering update,
+    /// or when its `overlay` transition (`transition: overlay 0.2s allow-discrete`) ends. Until
+    /// then it renders there (see `TElement::is_in_top_layer`), but no longer counts as in it.
+    pub(crate) fn request_top_layer_removal(&self, no_gc: &NoGC, element: &Element) {
+        if !self.top_layer_contains(element) {
+            return;
+        }
+        self.pending_top_layer_removals
+            .safe_borrow_mut(no_gc)
+            .push(Dom::from_ref(element));
+    }
+
     /// <https://fullscreen.spec.whatwg.org/#remove-an-element-from-the-top-layer-immediately>
     pub(crate) fn remove_from_top_layer(&self, no_gc: &NoGC, element: &Element) {
+        self.pending_top_layer_removals
+            .safe_borrow_mut(no_gc)
+            .retain(|e| &**e != element);
         self.top_layer.safe_borrow_mut(no_gc).retain(|e| &**e != element);
     }
 
+    /// Whether the element is in the top layer and not leaving it.
     pub(crate) fn top_layer_contains(&self, element: &Element) -> bool {
-        self.top_layer.borrow().iter().any(|e| &**e == element)
+        self.top_layer.borrow().iter().any(|e| &**e == element) &&
+            !self
+                .pending_top_layer_removals
+                .borrow()
+                .iter()
+                .any(|e| &**e == element)
+    }
+
+    /// Kroma patch: <https://drafts.csswg.org/css-position-4/#process-top-layer-removals>, after
+    /// style is up to date: elements whose `overlay` is now `none` (or that aren't rendered) leave.
+    fn process_top_layer_removals(&self, no_gc: &NoGC) {
+        if self.pending_top_layer_removals.borrow().is_empty() {
+            return;
+        }
+        let done: Vec<DomRoot<Element>> = self
+            .pending_top_layer_removals
+            .borrow()
+            .iter()
+            .filter(|element| {
+                !element.upcast::<Node>().is_connected() ||
+                    element.style_without_reflow().is_none_or(|style| {
+                        style.get_box().slow_clone_overlay() ==
+                            style::values::computed::TopLayer::None
+                    })
+            })
+            .map(|element| DomRoot::from_ref(&**element))
+            .collect();
+        for element in done {
+            self.remove_from_top_layer(no_gc, &element);
+        }
     }
 
     pub(crate) fn set_popover_pointerdown_target(&self, target: Option<Option<&HTMLElement>>) {

@@ -262,10 +262,10 @@ impl HTMLDialogElement {
         subject.set_open_state(cx.no_gc(), false);
 
         // Step 6. If is modal of subject is true, then request an element to be removed from the top layer given subject.
-        // (Removed immediately: Kroma has no overlay transitions.)
+        // (It stays while an `overlay` transition runs.)
         if subject.state().contains(ElementState::MODAL) {
             self.owner_document()
-                .remove_from_top_layer(cx.no_gc(), self.upcast());
+                .request_top_layer_removal(cx.no_gc(), self.upcast());
         }
 
         // Step 7. Let wasModal be the value of subject's is modal flag.

@@ -410,9 +410,9 @@ impl HTMLElement {
         if let Some(close_watcher) = close_watcher {
             close_watcher.destroy(cx.no_gc());
         }
-        // Step 13. Remove element from the top layer (immediately: Kroma has no overlay
-        // transitions).
-        document.remove_from_top_layer(cx.no_gc(), self.upcast());
+        // Step 13. Request an element to be removed from the top layer given element (it stays
+        // while an `overlay` transition runs).
+        document.request_top_layer_removal(cx.no_gc(), self.upcast());
         // Step 14. Set element's popover visibility state to hidden.
         self.upcast::<Element>()
             .set_state(cx.no_gc(), ElementState::POPOVER_OPEN, false);

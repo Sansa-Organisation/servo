@@ -205,6 +205,19 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.get_state_for_layout()
     }
 
+    /// Kroma patch: the fullscreen element, or one in the document's top layer (open popovers and
+    /// modal dialogs, and ones still running their exit transition).
+    fn is_in_top_layer(&self) -> bool {
+        self.element
+            .get_state_for_layout()
+            .contains(ElementState::FULLSCREEN) ||
+            self.element
+                .upcast::<Node>()
+                .owner_doc_for_layout()
+                .top_layer_for_layout()
+                .contains(&self.element)
+    }
+
     #[inline]
     fn id(&self) -> Option<&Atom> {
         // Script can't mutate the element while layout runs.

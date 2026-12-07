@@ -94,14 +94,17 @@ dialog:popover-open { display: block; }
   background-color: Canvas;
 }
 /* https://fullscreen.spec.whatwg.org/#top-layer: open popovers and modal dialogs render as
-   children of the viewport, above everything else. The internal-only -servo-top-layer property
-   marks them; the document's top layer gives their order. */
-:popover-open, dialog:modal { -servo-top-layer: auto; }
+   children of the viewport, above everything else; the document's top layer gives their order.
+   https://drafts.csswg.org/css-position-4/#overlay: an element renders there while its overlay is
+   auto, so a transition of overlay keeps a closing one there until it ends (Stylo derives the
+   internal-only -servo-top-layer from it). */
+:popover-open, dialog:modal { overlay: auto !important; }
 /* https://drafts.csswg.org/css-position-4/#backdrop (only rendered for top-layer elements) */
 ::backdrop {
   display: block;
   position: fixed;
   inset: 0;
+  overlay: auto !important;
   -servo-top-layer: auto;
 }
 :popover-open::backdrop {
@@ -437,9 +440,9 @@ textarea { white-space: pre-wrap; }
   /* intentionally not !important */
   object-fit:contain;
 
-  /* The internal-only -servo-top-layer property is used
-     to implement https://fullscreen.spec.whatwg.org/#top-layer */
-  -servo-top-layer: auto;
+  /* https://fullscreen.spec.whatwg.org/#top-layer (Stylo derives the internal-only
+     -servo-top-layer from it) */
+  overlay: auto !important;
 }
 
 iframe:fullscreen {
