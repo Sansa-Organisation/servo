@@ -53,21 +53,6 @@ pub(crate) struct LogicalSides1D<T> {
     pub end: T,
 }
 
-impl<T> LogicalSides1D<T> {
-    pub(crate) fn map<U>(&self, f: impl Fn(&T) -> U) -> LogicalSides1D<U> {
-        LogicalSides1D {
-            start: f(&self.start),
-            end: f(&self.end),
-        }
-    }
-}
-
-impl LogicalSides1D<AutoOr<&LengthPercentage>> {
-    pub(crate) fn percentages_relative_to(&self, basis: Au) -> LogicalSides1D<AutoOr<Au>> {
-        self.map(|value| value.map(|length_percentage| length_percentage.to_used_value(basis)))
-    }
-}
-
 impl<T: fmt::Debug> fmt::Debug for LogicalVec2<T> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         // Not using f.debug_struct on purpose here, to keep {:?} output somewhat compact

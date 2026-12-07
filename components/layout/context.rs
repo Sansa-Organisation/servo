@@ -63,6 +63,9 @@ pub(crate) struct LayoutContext<'a> {
 
     /// The device dimensions on which this layout is running, in device pixels.
     pub device_size: Size2D<f32, DevicePixel>,
+
+    /// Kroma patch: the anchors absolutely positioned boxes saw in the last layout.
+    pub anchor_map: std::sync::Arc<crate::anchor_position::AnchorMap>,
 }
 
 impl LayoutContext<'_> {

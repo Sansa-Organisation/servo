@@ -13,7 +13,7 @@ use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::position::T as ComputedPosition;
 use style::computed_values::transform_style::T as ComputedTransformStyle;
 use style::computed_values::unicode_bidi::T as UnicodeBidi;
-use style::logical_geometry::{LogicalAxis, PhysicalSide, WritingMode};
+use style::logical_geometry::{LogicalAxis, PhysicalAxis, PhysicalSide, WritingMode};
 use style::properties::ComputedValues;
 use style::properties::longhands::backface_visibility::computed_value::T as BackfaceVisiblity;
 use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
@@ -38,6 +38,7 @@ use unicode_bidi::Level;
 use webrender_api as wr;
 use webrender_api::units::LayoutTransform;
 
+use crate::anchor_position;
 use crate::dom_traversal::{Contents, NodeAndStyleInfo};
 use crate::fragment_tree::FragmentFlags;
 use crate::geom::{
@@ -395,23 +396,35 @@ pub(crate) trait ComputedValuesExt {
 
 impl ComputedValuesExt for ComputedValues {
     fn physical_box_offsets(&self) -> PhysicalSides<LengthPercentageOrAuto<'_>> {
-        fn convert(inset: &Inset) -> LengthPercentageOrAuto<'_> {
+        // Kroma patch: anchor functions resolve in layout (`crate::anchor_position`) for absolutely
+        // positioned boxes, where this gives `auto` for them (a resolved value then comes from
+        // the box's position), and are invalid for other boxes, where this gives the fallback.
+        fn convert(inset: &Inset, absolutely_positioned: bool) -> LengthPercentageOrAuto<'_> {
             match inset {
                 Inset::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
                 Inset::Auto => LengthPercentageOrAuto::Auto,
-                Inset::AnchorFunction(_) => unreachable!("anchor() should be disabled"),
-                Inset::AnchorSizeFunction(_) => unreachable!("anchor-size() should be disabled"),
-                Inset::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor() and anchor-size() should be disabled")
-                },
+                _ if absolutely_positioned => LengthPercentageOrAuto::Auto,
+                Inset::AnchorFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or(LengthPercentageOrAuto::Auto, |fallback| convert(fallback, false)),
+                Inset::AnchorSizeFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or(LengthPercentageOrAuto::Auto, |fallback| convert(fallback, false)),
+                Inset::AnchorContainingCalcFunction(_) => LengthPercentageOrAuto::Auto,
             }
         }
         let position = self.get_position();
+        let absolutely_positioned = matches!(
+            self.get_box().position,
+            ComputedPosition::Absolute | ComputedPosition::Fixed
+        );
         PhysicalSides::new(
-            convert(&position.top),
-            convert(&position.right),
-            convert(&position.bottom),
-            convert(&position.left),
+            convert(&position.top, absolutely_positioned),
+            convert(&position.right, absolutely_positioned),
+            convert(&position.bottom, absolutely_positioned),
+            convert(&position.left, absolutely_positioned),
         )
     }
 
@@ -425,7 +438,10 @@ impl ComputedValuesExt for ComputedValues {
     ) -> LogicalVec2<Size<LengthPercentage>> {
         let position = self.get_position();
         LogicalVec2::from_physical_size(
-            &PhysicalSize::new(position.get_width().into(), position.get_height().into()),
+            &PhysicalSize::new(
+                anchor_position::size(self, position.get_width(), PhysicalAxis::Horizontal),
+                anchor_position::size(self, position.get_height(), PhysicalAxis::Vertical),
+            ),
             containing_block_writing_mode,
         )
     }
@@ -437,8 +453,8 @@ impl ComputedValuesExt for ComputedValues {
         let position = self.get_position();
         LogicalVec2::from_physical_size(
             &PhysicalSize::new(
-                position.get_min_width().into(),
-                position.get_min_height().into(),
+                anchor_position::size(self, position.get_min_width(), PhysicalAxis::Horizontal),
+                anchor_position::size(self, position.get_min_height(), PhysicalAxis::Vertical),
             ),
             containing_block_writing_mode,
         )
@@ -451,8 +467,8 @@ impl ComputedValuesExt for ComputedValues {
         let position = self.get_position();
         LogicalVec2::from_physical_size(
             &PhysicalSize::new(
-                position.get_max_width().into(),
-                position.get_max_height().into(),
+                anchor_position::max_size(self, position.get_max_width(), PhysicalAxis::Horizontal),
+                anchor_position::max_size(self, position.get_max_height(), PhysicalAxis::Vertical),
             ),
             containing_block_writing_mode,
         )
@@ -521,8 +537,14 @@ impl ComputedValuesExt for ComputedValues {
             match inset {
                 Margin::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
                 Margin::Auto => LengthPercentageOrAuto::Auto,
-                Margin::AnchorSizeFunction(_) | Margin::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor-size() should be disabled")
+                // Kroma patch: `anchor-size()` resolves in layout for absolutely positioned boxes
+                // (`crate::anchor_position::used_margin`); elsewhere it's its fallback, or `0`.
+                Margin::AnchorSizeFunction(function) => match function.fallback.as_ref() {
+                    Some(fallback) => convert(fallback),
+                    None => LengthPercentageOrAuto::LengthPercentage(zero_length_percentage()),
+                },
+                Margin::AnchorContainingCalcFunction(_) => {
+                    LengthPercentageOrAuto::LengthPercentage(zero_length_percentage())
                 },
             }
         }
@@ -1314,9 +1336,37 @@ impl LayoutStyle<'_> {
             .percentages_relative_to(containing_block_inline_size);
         let style = self.style();
         let border = self.border_width(writing_mode);
-        let margin = style
-            .margin(writing_mode)
-            .percentages_relative_to(containing_block_inline_size);
+        // Kroma patch: `anchor-size()` in an absolutely positioned box's margins.
+        let margins = style.get_margin();
+        let margin = LogicalSides::from_physical(
+            &PhysicalSides::new(
+                anchor_position::used_margin(
+                    style,
+                    &margins.margin_top,
+                    PhysicalSide::Top,
+                    containing_block_inline_size,
+                ),
+                anchor_position::used_margin(
+                    style,
+                    &margins.margin_right,
+                    PhysicalSide::Right,
+                    containing_block_inline_size,
+                ),
+                anchor_position::used_margin(
+                    style,
+                    &margins.margin_bottom,
+                    PhysicalSide::Bottom,
+                    containing_block_inline_size,
+                ),
+                anchor_position::used_margin(
+                    style,
+                    &margins.margin_left,
+                    PhysicalSide::Left,
+                    containing_block_inline_size,
+                ),
+            ),
+            writing_mode,
+        );
         PaddingBorderMargin {
             padding_border_sums: LogicalVec2 {
                 inline: padding.inline_sum() + border.inline_sum(),
@@ -1478,4 +1528,12 @@ impl TransformExt for LayoutTransform {
         let post_translation = Self::translation(-x, -y, -z);
         post_translation.then(self).then(&pre_translation)
     }
+}
+
+/// Kroma patch: a `0` length-percentage to borrow.
+fn zero_length_percentage() -> &'static LengthPercentage {
+    thread_local! {
+        static ZERO: &'static LengthPercentage = Box::leak(Box::new(LengthPercentage::zero()));
+    }
+    ZERO.with(|zero| *zero)
 }

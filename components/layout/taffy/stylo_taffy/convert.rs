@@ -48,9 +48,13 @@ pub fn dimension(value: &stylo::Size) -> taffy::Dimension {
         stylo::Size::FitContentFunction(limit) => fit_content_function(&limit.0),
         stylo::Size::Stretch | stylo::Size::WebkitFillAvailable => taffy::Dimension::stretch(),
 
-        // Anchor positioning will be flagged off for time being
-        stylo::Size::AnchorSizeFunction(_) => unreachable!(),
-        stylo::Size::AnchorContainingCalcFunction(_) => unreachable!(),
+        // Kroma patch: anchor functions are only valid for absolutely positioned boxes, which
+        // Servo lays out itself; here they use their fallbacks.
+        stylo::Size::AnchorSizeFunction(function) => function
+            .fallback
+            .as_ref()
+            .map_or(taffy::Dimension::AUTO, dimension),
+        stylo::Size::AnchorContainingCalcFunction(_) => taffy::Dimension::AUTO,
     }
 }
 
@@ -69,10 +73,12 @@ pub fn min_size(value: &stylo::Size) -> taffy::LengthPercentageAuto {
             taffy::LengthPercentageAuto::AUTO
         },
 
-        // Anchor positioning will be flagged off for time being
-        stylo::Size::AnchorSizeFunction(_) | stylo::Size::AnchorContainingCalcFunction(_) => {
-            unreachable!("Anchor positioning is disabled in stylo")
-        },
+        // Kroma patch: anchor functions use their fallbacks here (see `dimension`).
+        stylo::Size::AnchorSizeFunction(function) => function
+            .fallback
+            .as_ref()
+            .map_or(taffy::LengthPercentageAuto::AUTO, min_size),
+        stylo::Size::AnchorContainingCalcFunction(_) => taffy::LengthPercentageAuto::AUTO,
     }
 }
 
@@ -91,10 +97,12 @@ pub fn max_size(value: &stylo::MaxSize) -> taffy::LengthPercentageAuto {
             taffy::LengthPercentageAuto::AUTO
         },
 
-        // Anchor positioning will be flagged off for time being
-        stylo::MaxSize::AnchorSizeFunction(_) | stylo::MaxSize::AnchorContainingCalcFunction(_) => {
-            unreachable!("Anchor positioning is disabled in stylo")
-        },
+        // Kroma patch: anchor functions use their fallbacks here (see `dimension`).
+        stylo::MaxSize::AnchorSizeFunction(function) => function
+            .fallback
+            .as_ref()
+            .map_or(taffy::LengthPercentageAuto::AUTO, max_size),
+        stylo::MaxSize::AnchorContainingCalcFunction(_) => taffy::LengthPercentageAuto::AUTO,
     }
 }
 
@@ -104,11 +112,12 @@ pub fn margin(val: &stylo::MarginVal) -> taffy::LengthPercentageAuto {
         stylo::MarginVal::Auto => taffy::LengthPercentageAuto::AUTO,
         stylo::MarginVal::LengthPercentage(val) => length_percentage(val).into(),
 
-        // Anchor positioning will be flagged off for time being
-        stylo::MarginVal::AnchorSizeFunction(_) |
-        stylo::MarginVal::AnchorContainingCalcFunction(_) => {
-            unreachable!("Anchor positioning is disabled in stylo")
-        },
+        // Kroma patch: anchor functions use their fallbacks here (see `dimension`).
+        stylo::MarginVal::AnchorSizeFunction(function) => function
+            .fallback
+            .as_ref()
+            .map_or(taffy::LengthPercentageAuto::length(0.), margin),
+        stylo::MarginVal::AnchorContainingCalcFunction(_) => taffy::LengthPercentageAuto::length(0.),
     }
 }
 
@@ -118,12 +127,16 @@ pub fn inset(val: &stylo::InsetVal) -> taffy::LengthPercentageAuto {
         stylo::InsetVal::Auto => taffy::LengthPercentageAuto::AUTO,
         stylo::InsetVal::LengthPercentage(val) => length_percentage(val).into(),
 
-        // Anchor positioning will be flagged off for time being
-        stylo::InsetVal::AnchorSizeFunction(_) |
-        stylo::InsetVal::AnchorFunction(_) |
-        stylo::InsetVal::AnchorContainingCalcFunction(_) => {
-            unreachable!("Anchor positioning is disabled in stylo")
-        },
+        // Kroma patch: anchor functions use their fallbacks here (see `dimension`).
+        stylo::InsetVal::AnchorSizeFunction(function) => function
+            .fallback
+            .as_ref()
+            .map_or(taffy::LengthPercentageAuto::AUTO, inset),
+        stylo::InsetVal::AnchorFunction(function) => function
+            .fallback
+            .as_ref()
+            .map_or(taffy::LengthPercentageAuto::AUTO, inset),
+        stylo::InsetVal::AnchorContainingCalcFunction(_) => taffy::LengthPercentageAuto::AUTO,
     }
 }
 

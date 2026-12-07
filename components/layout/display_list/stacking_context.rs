@@ -50,7 +50,7 @@ use crate::fragment_tree::{
     Fragment, FragmentFlags, FragmentTree, PositioningFragment,
 };
 use crate::geom::{
-    AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
+    LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
     PhysicalVec,
 };
 use crate::style_ext::{ComputedValuesExt, TransformExt};
@@ -1303,12 +1303,11 @@ impl BoxFragment {
         // of positioning.
         let scroll_frame_height = Au::from_f32_px(scroll_frame_size_for_resolve.height);
         let scroll_frame_width = Au::from_f32_px(scroll_frame_size_for_resolve.width);
-        let offsets = style.physical_box_offsets();
-        let offsets = PhysicalSides::<AuOrAuto>::new(
-            offsets.top.map(|v| v.to_used_value(scroll_frame_height)),
-            offsets.right.map(|v| v.to_used_value(scroll_frame_width)),
-            offsets.bottom.map(|v| v.to_used_value(scroll_frame_height)),
-            offsets.left.map(|v| v.to_used_value(scroll_frame_width)),
+        // Kroma patch: through `anchor_position`, so anchor functions use their fallbacks.
+        let offsets = crate::anchor_position::used_insets(
+            &style,
+            Some(scroll_frame_width),
+            Some(scroll_frame_height),
         );
         self.set_resolved_sticky_insets(offsets);
 

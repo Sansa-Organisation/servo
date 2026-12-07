@@ -585,6 +585,21 @@ impl IndependentFormattingContext {
         let cbbs = containing_block.size.block;
         let containing_block_writing_mode = containing_block.style.writing_mode;
         let style = self.style().clone();
+
+        // Kroma patch: resolve `anchor()` and `anchor-size()` against the anchors this box saw in
+        // the last layout (sizes and margins resolve them where they're read, through the active
+        // context).
+        let anchor_context = layout_context.anchor_map.context_for(
+            self.base_fragment_info()
+                .tag
+                .map(|tag| tag.to_display_list_fragment_id()),
+            &style,
+            containing_block,
+            containing_block_origin,
+        );
+        let _active_anchor_context =
+            crate::anchor_position::ActiveAnchorContext::new(anchor_context);
+
         let layout_style = self.layout_style();
         let ContentBoxSizesAndPBM {
             content_box_sizes,
@@ -595,11 +610,20 @@ impl IndependentFormattingContext {
         let is_table_or_replaced = is_table || self.is_replaced();
         let preferred_aspect_ratio = self.preferred_aspect_ratio(&pbm.padding_border_sums);
 
-        let box_offset = style.box_offsets(containing_block.style.writing_mode);
+        let physical_containing_block_size =
+            containing_block.size.to_physical_size(containing_block_writing_mode);
+        let box_offset = LogicalSides::from_physical(
+            &crate::anchor_position::used_insets(
+                &style,
+                Some(physical_containing_block_size.width),
+                Some(physical_containing_block_size.height),
+            ),
+            containing_block_writing_mode,
+        );
 
         // When the "static-position rect" doesn't come into play, we do not do any alignment
         // in the inline axis.
-        let inline_box_offsets = box_offset.inline_sides().percentages_relative_to(cbis);
+        let inline_box_offsets = box_offset.inline_sides();
         let inline_alignment = match inline_box_offsets.either_specified() {
             true => style.get_justify_self().0,
             false => resolved_alignment.inline,
@@ -623,7 +647,7 @@ impl IndependentFormattingContext {
 
         // When the "static-position rect" doesn't come into play, we re-resolve "align-self"
         // against this containing block.
-        let block_box_offsets = box_offset.block_sides().percentages_relative_to(cbbs);
+        let block_box_offsets = box_offset.block_sides();
         let block_alignment = match block_box_offsets.either_specified() {
             true => style.get_align_self().0,
             false => resolved_alignment.block,
@@ -1109,18 +1133,18 @@ pub(crate) fn relative_adjustement(
     // other browsers and treat them as 'auto' offsets.
     let cbis = containing_block.size.inline;
     let cbbs = containing_block.size.block;
-    let box_offsets = style
-        .box_offsets(containing_block.style.writing_mode)
-        .map_inline_and_block_axes(
-            |value| value.map(|value| value.to_used_value(cbis)),
-            |value| match cbbs {
-                SizeConstraint::Definite(cbbs) => value.map(|value| value.to_used_value(cbbs)),
-                _ => match value.non_auto().and_then(|value| value.to_length()) {
-                    Some(value) => AuOrAuto::LengthPercentage(value.into()),
-                    None => AuOrAuto::Auto,
-                },
-            },
-        );
+    // Kroma patch: through `anchor_position`, so anchor functions use their fallbacks.
+    let writing_mode = containing_block.style.writing_mode;
+    let (width, height) = match (writing_mode.is_horizontal(), cbbs) {
+        (true, SizeConstraint::Definite(cbbs)) => (Some(cbis), Some(cbbs)),
+        (true, _) => (Some(cbis), None),
+        (false, SizeConstraint::Definite(cbbs)) => (Some(cbbs), Some(cbis)),
+        (false, _) => (None, Some(cbis)),
+    };
+    let box_offsets = LogicalSides::from_physical(
+        &crate::anchor_position::used_insets(style, width, height),
+        writing_mode,
+    );
     fn adjust(start: AuOrAuto, end: AuOrAuto) -> Au {
         match (start, end) {
             (AuOrAuto::Auto, AuOrAuto::Auto) => Au::zero(),

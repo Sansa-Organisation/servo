@@ -185,6 +185,10 @@ pub struct LayoutThread {
     /// Kroma patch: the size containers recorded after the last layout (container queries).
     kroma_container_nodes: RefCell<rustc_hash::FxHashSet<usize>>,
 
+    /// Kroma patch: the anchors absolutely positioned boxes saw in the last layout (anchor
+    /// positioning).
+    kroma_anchor_map: RefCell<std::sync::Arc<crate::anchor_position::AnchorMap>>,
+
     /// Whether or not cumulative containing blocks offsets have been set into the
     /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
     /// construction, but if a layout query needs these value beforehand, they are
@@ -937,6 +941,7 @@ impl LayoutThread {
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
             kroma_container_nodes: Default::default(),
+            kroma_anchor_map: Default::default(),
             need_new_stacking_context_tree: Cell::new(false),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
@@ -1227,6 +1232,38 @@ impl LayoutThread {
             changed_containers = self.kroma_record_container_sizes();
         }
 
+        // Kroma patch: anchor positioning. Absolutely positioned boxes were positioned against
+        // the anchors of the previous layout; lay out again the boxes that now see different
+        // anchors (a few rounds, for boxes anchored to anchored boxes).
+        if reflow_phases_run.contains(ReflowPhasesRun::RanLayout) {
+            let mut anchor_rounds = 0;
+            loop {
+                let changed = self.kroma_record_anchors(root_element);
+                if changed.is_empty() || anchor_rounds == 4 {
+                    break;
+                }
+                anchor_rounds += 1;
+                let style_root = unsafe { root_element.dangerous_style_element() };
+                if !kroma_relayout_anchored(style_root, &changed) {
+                    break;
+                }
+                let Some(restyle) = reflow_request.restyle.as_mut() else {
+                    break;
+                };
+                restyle.dirty_root = Some(root_element.as_node().trusted_node_address());
+                restyle.stylesheets_changed = false;
+                let (phases, more_iframe_sizes, _) = self.restyle_and_build_trees(
+                    &mut reflow_request,
+                    document,
+                    root_element,
+                    &image_resolver,
+                    accessibility_damage.as_mut(),
+                );
+                reflow_phases_run.insert(phases);
+                iframe_sizes.extend(more_iframe_sizes);
+            }
+        }
+
         if accessibility_damage.is_none() &&
             reflow_phases_run.contains(ReflowPhasesRun::RanLayout) &&
             self.accessibility_tree.borrow().is_some()
@@ -1445,6 +1482,7 @@ impl LayoutThread {
             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
             device_size: reflow_request.viewport_details.device_size.cast_unit(),
+            anchor_map: self.kroma_anchor_map.borrow().clone(),
         };
 
         let restyle = reflow_request
@@ -2401,6 +2439,20 @@ impl LayoutThread {
     /// Kroma patch: record every size container's content-box size from the new fragment tree
     /// (`script::layout_dom::container_sizes`, read by `query_container_size`), and return the
     /// containers whose size differs from what style evaluated their queries against.
+    /// Kroma patch: record the anchors absolutely positioned boxes see in the fragment tree, and
+    /// return the `OpaqueNode`s of the boxes that see different ones than in the last layout.
+    fn kroma_record_anchors(&self, root_element: ServoLayoutElement<'_>) -> Vec<usize> {
+        let map = match &*self.fragment_tree.borrow() {
+            Some(tree) => crate::anchor_position::record(tree, |nodes| {
+                kroma_tree_order(unsafe { root_element.dangerous_style_element() }, nodes)
+            }),
+            None => Default::default(),
+        };
+        let changed = map.changed_since(&self.kroma_anchor_map.borrow());
+        *self.kroma_anchor_map.borrow_mut() = std::sync::Arc::new(map);
+        changed
+    }
+
     fn kroma_record_container_sizes(&self) -> Vec<usize> {
         use script::layout_dom::container_sizes;
         use crate::fragment_tree::Fragment;
@@ -2437,6 +2489,57 @@ impl LayoutThread {
         *previous = current;
         changed
     }
+}
+
+/// Kroma patch: damage the elements `changed` (by `OpaqueNode` value) so they're laid out again;
+/// returns whether any was found.
+fn kroma_relayout_anchored(root: ServoDangerousStyleElement<'_>, changed: &[usize]) -> bool {
+    let changed: rustc_hash::FxHashSet<usize> = changed.iter().copied().collect();
+    let mut found = false;
+    let mut stack = vec![root];
+    while let Some(element) = stack.pop() {
+        if changed.contains(&element.as_node().opaque().0) {
+            if let Some(mut data) = element.mutate_data() {
+                data.damage.insert(style::selector_parser::RestyleDamage::RELAYOUT);
+                found = true;
+            }
+            unsafe { element.set_dirty_descendants() };
+            let mut current = element.traversal_parent();
+            while let Some(parent) = current {
+                unsafe { parent.set_dirty_descendants() };
+                current = parent.traversal_parent();
+            }
+        }
+        for child in element.traversal_children() {
+            if let Some(child) = child.as_element() {
+                stack.push(child);
+            }
+        }
+    }
+    found
+}
+
+/// Kroma patch: the tree order of the elements in `nodes` (by `OpaqueNode` value).
+fn kroma_tree_order(
+    root: ServoDangerousStyleElement<'_>,
+    nodes: &rustc_hash::FxHashSet<usize>,
+) -> rustc_hash::FxHashMap<usize, usize> {
+    let mut order = rustc_hash::FxHashMap::default();
+    let mut index = 0;
+    let mut stack = vec![root];
+    while let Some(element) = stack.pop() {
+        let node = element.as_node().opaque().0;
+        if nodes.contains(&node) {
+            order.insert(node, index);
+        }
+        index += 1;
+        let children: Vec<_> = element
+            .traversal_children()
+            .filter_map(|child| child.as_element())
+            .collect();
+        stack.extend(children.into_iter().rev());
+    }
+    order
 }
 
 /// Kroma patch: mark the containers `changed` (by `OpaqueNode` value) for a restyle of their
