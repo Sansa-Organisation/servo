@@ -480,13 +480,10 @@ details[open]::details-content {
 }
 
 /*
- * Until servo supports svg properly, make sure to at least prevent svg
- * children from being layed out and rendered like usual html.
- * https://github.com/servo/servo/issues/10646
+ * An inline <svg> is a replaced element: layout never lays out what's in it, which is drawn from
+ * a serialization of the subtree with each element's computed painting styles. Its children are
+ * styled like any element's, so that the page's CSS reaches them.
  */
-svg > * {
-  display: none;
-}
 
 *|*::-servo-anonymous-box {
   unicode-bidi: inherit;
